@@ -1,8 +1,47 @@
 # Hardware notes from BIOS bring-up
 
+[Docs index](README.md)
+
 Empirically derived facts, found by tracing SCPH-50000 execution and
 disassembling the code at hang sites. Useful both for this emulator and for
 the BIOS reimplementation project (`PS2BiosRebuild`).
+
+## Contents
+
+**Boot and reset**
+
+- [Reset / CPU discrimination](#reset--cpu-discrimination)
+- [RDRAM init (InitRDRAM, ROM module `RDRAM` at offset 0x41000)](#rdram-init-initrdram-rom-module-rdram-at-offset-0x41000)
+- [Interrupt expectations during boot](#interrupt-expectations-during-boot)
+- [EE kernel LoadExecPS2 path (game ELF boot)](#ee-kernel-loadexecps2-path-game-elf-boot)
+- [IOP silent reboot (sceSifIopReset)](#iop-silent-reboot-scesifiopreset)
+- [Disc boot: PS2 logo and the boot chime (SCPH-50000, SLPS-25918)](#disc-boot-ps2-logo-and-the-boot-chime-scph-50000-slps-25918)
+- [PS2LOGO's intro and the EE dual-issue gap](#ps2logos-intro-and-the-ee-dual-issue-gap)
+
+**Processors**
+
+- [EE timers (learned during OSDSYS bring-up)](#ee-timers-learned-during-osdsys-bring-up)
+- [EE kernel TLB usage](#ee-kernel-tlb-usage)
+- [VU0 macro mode (COP2)](#vu0-macro-mode-cop2)
+- [IOP load-delay pipeline (the "SCP" bug)](#iop-load-delay-pipeline-the-scp-bug)
+
+**Graphics**
+
+- [ROMGSCRT (GS/CRT controller at 0x1A00000x, via SBUS)](#romgscrt-gscrt-controller-at-0x1a00000x-via-sbus)
+- [VIF1 / OSDSYS drawing path](#vif1--osdsys-drawing-path)
+- [GS lessons from the OSD boot screens](#gs-lessons-from-the-osd-boot-screens)
+- [OSD browser render pipeline](#osd-browser-render-pipeline)
+- [GS notes from Amagami (SLPS-25918)](#gs-notes-from-amagami-slps-25918)
+
+**Links, discs, pads and sound**
+
+- [SIF (EE<->IOP)](#sif-ee-iop)
+- [SIF DMA packet framing](#sif-dma-packet-framing)
+- [CDVD osdconfig (what makes the OSD skip first-boot setup)](#cdvd-osdconfig-what-makes-the-osd-skip-first-boot-setup)
+- [CDVD disc reads and the disc key](#cdvd-disc-reads-and-the-disc-key)
+- [SIO2 memory-card transfers (MCMAN's shapes)](#sio2-memory-card-transfers-mcmans-shapes)
+- [SIO2 (pads/memory cards)](#sio2-padsmemory-cards)
+- [SPU2 transfer engine (what libspu2 / libsd wait on)](#spu2-transfer-engine-what-libspu2--libsd-wait-on)
 
 ## Reset / CPU discrimination
 

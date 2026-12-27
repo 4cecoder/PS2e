@@ -1,0 +1,125 @@
+name: Test
+
+# The files that changed decide how much runs:
+#   docs only              -> link check
+#   any code               -> link check + quick tests (Linux x86-64)
+#   the emulated machine   -> all of the above + deep tests (three systems, and
+#                             the core with its optional features off)
+# tools/ci_scope.sh holds the rules. A manual run is always deep.
+#
+# deinterlace_full_frame_cost is skipped because it measures time, which shared
+# machines cannot do reliably. A plain `cargo test` runs it.
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  scope:
+    name: choose tests, check docs
+    # A pull request from this repository was already tested by its push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.pick.outputs.code }}
+      deep: ${{ steps.pick.outputs.deep }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: python3 tools/check_docs.py
+      - run: tools/ci_scope.sh --self-test
+      - id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          case "$EVENT" in
+            workflow_dispatch) tools/ci_scope.sh --all ;;
+            pull_request) git diff --name-only "$BASE...HEAD" | tools/ci_scope.sh ;;
+            *)
+              # A new branch or a force push has no usable previous commit.
+              if [ "$GITHUB_REF_NAME" = main ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                git diff --name-only "$BEFORE" HEAD | tools/ci_scope.sh
+              elif [ "$GITHUB_REF_NAME" != main ]; then
+                git diff --name-only origin/main...HEAD | tools/ci_scope.sh
+              else
+                tools/ci_scope.sh --all
+              fi ;;
+          esac | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+
+  quick:
+    name: quick (Linux x86-64)
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Branches read main's cache, so they do not push it out of the quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --profile ci --workspace --locked --no-fail-fast -- --skip deinterlace_full_frame_cost
+
+  deep:
+    name: deep (${{ matrix.name }})
+    needs: scope
+    if: needs.scope.outputs.deep == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux ARM, interpreter
+            os: ubuntu-24.04-arm
+            args: -p ps2-core -p ps2-debug --features ps2-core/threads
+          - name: Windows x86-64, recompiler
+            os: windows-latest
+            args: -p ps2-core -p ps2-debug --features ps2-core/jit,ps2-core/threads
+          # The interpreter is the reference, so it is tested without the rest.
+          - name: Linux, core with no optional features
+            os: ubuntu-latest
+            args: -p ps2-core --no-default-features
+          - name: Linux, recompiler without threads
+            os: ubuntu-latest
+            args: -p ps2-core --features jit
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Branches read main's cache, so they do not push it out of the quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - shell: bash
+        run: cargo test --profile ci ${{ matrix.args }} --locked --no-fail-fast -- --skip deinterlace_full_frame_cost
+
+  result:
+    name: test result
+    needs: [scope, quick, deep]
+    if: always() && needs.scope.result != 'skipped'
+    runs-on: ubuntu-latest
+    steps:
+      # A step with its own `if` is skipped when a needed job failed, so the
+      # check is in the script.
+      - name: Fail unless every job passed or was not needed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for r in $RESULTS; do
+            case "$r" in success | skipped) ;; *) exit 1 ;; esac
+          done

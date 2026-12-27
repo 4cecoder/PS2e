@@ -1,0 +1,18 @@
+# Git hooks. Install once per clone with: lefthook install
+# Commit checks take about a second. Push checks test only what changed.
+# rustfmt is not checked: the code is formatted by hand, and reformatting it
+# would conflict with every merge from the original project.
+pre-commit:
+  commands:
+    no-game-data:
+      run: tools/check_no_game_data.sh {staged_files}
+    conflict-markers:
+      run: git diff --cached --check
+    docs:
+      glob: "*.md"
+      run: python3 tools/check_docs.py
+
+pre-push:
+  commands:
+    test-what-changed:
+      run: tools/test_changed.sh

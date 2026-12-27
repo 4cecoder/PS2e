@@ -1,5 +1,7 @@
 # Cheats
 
+[Docs index](README.md)
+
 PS2e applies pnach patches once per frame, at the start of vertical blank.
 Writes go through the debugger's poke path rather than straight into RAM,
 so the EE and IOP recompilers are told about pages they hold translated
