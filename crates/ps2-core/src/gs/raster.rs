@@ -75,7 +75,25 @@ fn plane_attrs(v: &Vertex) -> [i64; PLANES] {
 /// steps are summed into it: the sum only ever overshoots, by at most one
 /// unit per term. Flooring would leave it a hair below and `>> FRAC` would
 /// land on the integer before.
+#[inline(always)]
 fn fixed_div(n: i128, d: i128) -> i64 {
+    // Every triangle divides 24 or 33 times here, and a 128-bit divide is a
+    // library call. With n = q * d + r the quotient is q * 2^FRAC plus that
+    // of r alone, and both divides nearly always fit the hardware's 64 bits.
+    if let Ok(n) = i64::try_from(n)
+        && d < 1 << (62 - FRAC)
+    {
+        if n == 0 {
+            return 0;
+        }
+        let d = d as i64;
+        let (q, r) = (n.div_euclid(d), n.rem_euclid(d));
+        return (q << FRAC).wrapping_add(((r << FRAC) + d - 1) / d);
+    }
+    fixed_div_wide(n, d)
+}
+
+fn fixed_div_wide(n: i128, d: i128) -> i64 {
     (n * (1i128 << FRAC) + d - 1).div_euclid(d) as i64
 }
 
@@ -789,6 +807,9 @@ impl Gs {
 
     /// Bring-up aid: describe each distinct render-target setup once.
     fn log_target(&mut self, attrs: u64, kind: &str, n: usize) {
+        if !tracing::enabled!(target: "ps2_core::gs::target", tracing::Level::DEBUG) {
+            return;
+        }
         let ctx = self.ctx[((attrs >> 9) & 1) as usize];
         let key = ctx.frame ^ ctx.zbuf.rotate_left(13) ^ ctx.test.rotate_left(29) ^ ctx.scissor.rotate_left(43) ^ 0x5A5A;
         if self.seen_targets.len() >= 4096 && !self.seen_targets.contains_key(&key) {
@@ -822,6 +843,9 @@ impl Gs {
     /// Bring-up aid: describe small primitives (particles, glyphs) once per
     /// distinct texture/blend setup.
     fn log_small_prim(&mut self, kind: &str, attrs: u64, w: i32, h: i32, v0: &Vertex, v1: &Vertex) {
+        if !tracing::enabled!(target: "ps2_core::gs::small", tracing::Level::DEBUG) {
+            return;
+        }
         let ctx = self.ctx[((attrs >> 9) & 1) as usize];
         let key = ctx.tex0 ^ (attrs << 1) ^ ctx.alpha.rotate_left(17) ^ ctx.test.rotate_left(40);
         if self.seen_tex0.len() >= 4096 || !self.seen_tex0.insert(key) {
@@ -3713,6 +3737,27 @@ mod tests {
 
     /// The 64-bit shortcut of the per-pixel STQ divide gives what the
     /// 128-bit divide gives, across signs, exponents, saturation and Q = 0.
+    /// The 64-bit shortcut of `fixed_div` is exact, on both sides of its
+    /// limits.
+    #[test]
+    fn fixed_div_is_exact() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..200_000 {
+            let n = (rnd() as i64 >> (rnd() % 64)) as i128 * if rnd() % 8 == 0 { 1 << 20 } else { 1 };
+            let d = (rnd() >> (rnd() % 63 + 1)).max(1) as i128;
+            assert_eq!(fixed_div(n, d), fixed_div_wide(n, d), "{n} / {d}");
+        }
+        for (n, d) in [(0, 1), (-1, 1), (-1, 3), (i64::MIN as i128, 1), (i64::MAX as i128, 1 << (62 - FRAC)), (5, (1 << (62 - FRAC)) - 1)] {
+            assert_eq!(fixed_div(n, d), fixed_div_wide(n, d), "{n} / {d}");
+        }
+    }
+
     #[test]
     fn stq_coords_match_the_plain_divide() {
         let ti = TexInfo::new(&Context { tex0: 10 | (6 << 4), ..Context::default() }, 0, 0);

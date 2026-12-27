@@ -189,12 +189,8 @@ impl Vif {
             // its element is read (an S format reads one and broadcasts).
             let need = if row_filled {
                 0
-            } else if vl == 3 {
-                2
-            } else if vn == 0 {
-                esize
             } else {
-                (vn as usize + 1) * esize
+                vector_bytes(vn, vl)
             };
             if buf.len() - pos < need {
                 break; // wait for more stream words
@@ -218,7 +214,11 @@ impl Vif {
             let write_field = |data: &mut [u8], f: usize, v: u32| {
                 data[a + f * 4..a + f * 4 + 4].copy_from_slice(&v.to_le_bytes());
             };
-            if row_filled {
+            if vn == 3 && vl == 0 && !masked && stmod == 0 && !row_filled {
+                // V4-32 as it is, the bulk of most streams.
+                vu1.data[a..a + 16].copy_from_slice(&buf[pos..pos + 16]);
+                pos += 16;
+            } else if row_filled {
                 for (f, r) in row.iter().enumerate() {
                     write_field(&mut vu1.data, f, *r);
                 }
@@ -332,9 +332,12 @@ impl Vif {
                     }
                 }
             }
-            State::Unpack { buf, .. } => {
+            State::Unpack { buf, vn, vl, .. } => {
                 buf.extend_from_slice(&w.to_le_bytes());
-                self.unpack_drain(vu1);
+                // The last drain stopped for want of one vector's input.
+                if buf.len() >= vector_bytes(*vn, *vl) {
+                    self.unpack_drain(vu1);
+                }
             }
             State::Mpg { addr, words } => {
                 let a = *addr & vu1.micro_mask;
@@ -471,6 +474,12 @@ impl Vif {
             }
         }
     }
+}
+
+/// Stream bytes one vector of an UNPACK format takes.
+#[inline(always)]
+fn vector_bytes(vn: u32, vl: u32) -> usize {
+    if vl == 3 { 2 } else { (vn as usize + 1) * (4 >> vl) }
 }
 
 #[cfg(test)]
