@@ -25,10 +25,10 @@ swap_fields = false         # flip which rows each field lands on
 internal_2x = false         # true 2x edges on 3D geometry
 cheats = false              # apply <disc>.pnach next to the disc image
                             # (which of its cheats are off: cheats.toml)
-pane = true                 # open the side pane at startup
-pane_width = 420.0          # and the width it opens at
-window_width = 960.0        # window size at the last exit, in egui points
-window_height = 640.0
+tools = false               # show the debug tools at startup
+tools_width = 460.0         # and the width they open at
+window_width = 1024.0       # window size at the last exit, in egui points
+window_height = 768.0
 
 [keys]                      # digital pad; egui key names
 cross = "Z"

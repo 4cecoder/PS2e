@@ -17,7 +17,7 @@ is skipped with its line number, and the rest of the file still runs.
 
 ## The Cheats page
 
-The side pane's Cheats page lists one checkbox per `[Name]` section of
+Settings > Cheats lists one checkbox per `[Name]` section of
 the disc's pnach, with the lines that section lost shown under it.
 Nothing applies until "Apply cheats" at the top is on; that switch is
 `cheats` in `config.toml` and defaults to off, so a `.pnach` left beside
@@ -53,7 +53,7 @@ soon as the serial is known.
 
 ## From the memory scanner
 
-The pane's Memory page has the usual find-a-value-and-narrow-it-down
+The Memory page of the debug tools has the usual find-a-value-and-narrow-it-down
 scanner. Each hit has a "+" beside it that writes a cheat holding that
 value at that address into the disc's pnach:
 

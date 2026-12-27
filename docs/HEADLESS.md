@@ -25,6 +25,7 @@ to run, which is what changes get checked against.
 | `--load-state <p>` | Start from a save state instead of the reset vector |
 | `--screenshot <p>` | Final framebuffer as `.bmp` or `.png`, by extension |
 | `--screenshot-every N` | Also write `<stem>_<n>.<ext>` every N cycles |
+| `--ui-shots <dir>` | Not headless: opens every screen of the window, writes a PNG of each, exits |
 | `--wav <p>` | Write the SPU2 output as a 48 kHz stereo WAV |
 | `--dump <dir>` | EE/IOP RAM, GS VRAM, VU1 and SPU2 dumps after the run |
 | `--memcard <p>` | Card image to load and persist |

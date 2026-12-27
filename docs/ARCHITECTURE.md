@@ -279,10 +279,10 @@ handshakes are refused.
    to 4-bit indexed output.
 6. **Front-end and speed** *(in progress)* — Front-end *(done)*:
    eframe/wgpu window with keyboard and gilrs gamepad input (rebindable;
-   the gamepad also drives both analog sticks), menu/status bar, a tabbed
-   side pane (Settings, a per-cheat Cheats page, a memory viewer with a
-   cheat-value scanner that can keep a hit as a cheat, both
-   register files), TTY panel, save states (postcard + zstd), disc
+   the gamepad also drives both analog sticks and the menus), a game list
+   with covers, a pause menu, settings with a per-cheat page, debug tools
+   (a memory viewer with a cheat-value scanner that can keep a hit as a
+   cheat, both register files, console text), save states (postcard + zstd), disc
    swapping through the drive tray, pnach cheats applied at vblank, F11
    fullscreen, BMP and PNG screenshots, window size and 720p/1080p
    display presets persisted in `config.toml`, a GPU display scaler

@@ -58,16 +58,14 @@ swap_fields = false
 # pixel work.
 internal_2x = false
 
-# Side pane on the right (Settings / Memory / Registers), and the width
-# it opens at. The View menu toggles it; the width follows the last drag.
-pane = true
-pane_width = 420.0
+# Debug tools beside the game (memory, registers, console), and the width
+# they open at. The width follows the last drag.
+tools = false
+tools_width = 460.0
 
-# Window size at the last exit. With pane_width it decides how big the
-# display comes back: View > Display size sets the window, and the window
-# is what is saved here.
-window_width = 960.0
-window_height = 640.0
+# Window size at the last exit.
+window_width = 1024.0
+window_height = 768.0
 
 # Memory card image (blank until the BIOS browser formats it).
 # Defaults to memcard0.ps2 next to this file.
@@ -76,12 +74,12 @@ window_height = 640.0
 # Save-state file for F5/F9. Defaults to state0.sst next to this file.
 #state = "state0.sst"
 
-# Apply the patches in <image>.pnach next to the disc image. The pane's
-# Cheats page has the same switch, and lists what the file holds; which of
+# Apply the patches in <image>.pnach next to the disc image. Settings >
+# Cheats has the same switch, and lists what the file holds; which of
 # those are switched off is remembered per disc in cheats.toml.
 cheats = false
 
-# Digital pad bindings. Settings > Input > Keyboard edits these from the
+# Digital pad bindings. Settings > Controls edits these from the
 # window; the names it writes are the ones egui reports: letters and digits
 # as themselves ("X", "1"), arrows as "Up"/"Down"/"Left"/"Right", plus
 # "Enter", "Backspace", "Space" and "F1".."F35". Omitted buttons keep the
@@ -149,13 +147,11 @@ pub struct Config {
     pub internal_2x: bool,
     /// Apply the cheats found next to the disc image (`<image>.pnach`).
     pub cheats: bool,
-    /// Show the side pane at startup, and the width it opens at. egui's
+    /// Show the debug tools at startup, and the width they open at. egui's
     /// own persistence is not compiled in, so the width lives here.
-    pub pane: bool,
-    pub pane_width: f32,
-    /// Window size at the last exit, in egui points. Restoring it along
-    /// with `pane_width` brings the display back to the size it was, which
-    /// is what makes a "Display size" pick outlive the session.
+    pub tools: bool,
+    pub tools_width: f32,
+    /// Window size at the last exit, in egui points.
     pub window_width: f32,
     pub window_height: f32,
     pub keys: KeyBindings,
@@ -450,10 +446,10 @@ impl Default for Config {
             swap_fields: false,
             internal_2x: false,
             cheats: false,
-            pane: true,
-            pane_width: 420.0,
-            window_width: 960.0,
-            window_height: 640.0,
+            tools: false,
+            tools_width: 460.0,
+            window_width: 1024.0,
+            window_height: 768.0,
             keys: KeyBindings::default(),
             pad: PadBindings::default(),
             hotkeys: HotKeys::default(),
@@ -587,18 +583,19 @@ mod tests {
         assert_eq!(back.state, cfg.state);
     }
 
-    /// The pane fields are scalars, so they have to sit ahead of the
+    /// The tools fields are scalars, so they have to sit ahead of the
     /// `[keys]`/`[pad]`/`[hotkeys]` tables for `Config::save` to emit them.
     #[test]
-    fn pane_state_round_trips_and_defaults_to_open() {
+    fn tools_state_round_trips_and_defaults_to_closed() {
         let cfg = Config::default();
-        assert!(cfg.pane);
+        assert!(!cfg.tools);
         let text = toml::to_string_pretty(&cfg).expect("serializes");
         let back: Config = toml::from_str(&text).expect("parses back");
-        assert_eq!(back.pane, cfg.pane);
-        assert_eq!(back.pane_width, cfg.pane_width);
-        let closed: Config = toml::from_str("pane = false").expect("parses");
-        assert!(!closed.pane);
+        assert_eq!(back.tools, cfg.tools);
+        assert_eq!(back.tools_width, cfg.tools_width);
+        // A file from before the tools replaced the side pane still loads.
+        let old: Config = toml::from_str("pane = true\ntools = true").expect("parses");
+        assert!(old.tools);
         assert_eq!(back.window_width, cfg.window_width);
         assert_eq!(back.window_height, cfg.window_height);
     }

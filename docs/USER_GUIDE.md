@@ -16,51 +16,41 @@ ps2e [--bios <path>] [--disc <image>]
 A disc image is a raw ISO of 2048-byte sectors. 2352-byte CD images are not
 supported — the PS2 titles this targets are DVDs.
 
-Without `--disc` the BIOS browser runs. The machine starts running as soon
-as the window opens.
+## The window
 
-"Insert disc..." in the Emulation menu swaps the disc the way the console
-does: the drive opens, the file picker comes up, and the drive closes on
-whatever was picked — cancelling puts the old disc back. Emulation never
-stops, so a multi-disc title can change discs where it asks you to, and
-from the browser the console picks the new disc up and boots it on its own.
-It takes the drive a few seconds to spin a disc up and identify it, as it
-does on hardware. "Boot disc..." is the same thing plus a power cycle, for
-starting a disc over.
+| Screen | What it is for | How to open it |
+|---|---|---|
+| Games | Every disc you have played, with a picture of where you left it | Start without `--disc`, or the house icon |
+| Game | The game, with the whole window to itself | Pick a game, drop an image on the list, or use `--disc` |
+| Pause menu | Save and load state, change disc, restart | Esc |
+| Settings | Display, sound, controls and cheats | The gear icon |
+| Debug tools | Memory, registers and console text beside the game | The `< >` icon |
 
-The window shows the display, with a menu bar for run control and a status
-bar underneath. Emulation covers run/pause, step, reset (a power cycle; the
-disc, memory card and mechacon NVRAM stay in), the two disc commands,
-save/load state and screenshots; View toggles fullscreen, the
-side pane and the TTY console, and sizes the window to a 720p or 1080p
-display; Help lists the current key bindings.
+Move the pointer over the game to show the bar with the icons and the speed.
+It hides again after two seconds.
 
-Settings live in the side pane on the right, which has four pages behind a
-row of tabs: Settings (display scaler, aspect ratio, deinterlacer, field
-order, internal 2x rendering, master volume, keyboard bindings), Cheats
-(the disc's pnach, one switch per cheat -- see [docs/CHEATS.md](CHEATS.md)),
-Memory (a RAM viewer and the cheat-value scanner, which can turn a hit
-into a cheat) and Registers (both CPUs' register files). Only the
-page on screen is fed by the emulator, so the two behind it cost nothing,
-and the whole pane can be closed from the View menu. The pane's width and
-whether it opens are remembered in `config.toml`.
+A gamepad works in the menus too: the d-pad moves, cross selects and circle
+goes back. The guide button opens the pause menu.
 
-View > Display size resizes the *window* until the display itself is 720 or
-1080 pixels tall, at whatever aspect ratio is selected, so a window dragged
-to some arbitrary size can be put back to a known one. The side pane and the
-TTY panel keep their size across it; only the display grows or shrinks. A
-window too big for the desktop is whatever the window manager makes of it.
+### Discs
 
-The window's own size is remembered across runs, so a display size picked
-here comes back on the next launch along with it. Fullscreen is not saved.
+- **Start without a disc** runs the BIOS browser.
+- **Change disc** opens the drive, asks for an image and closes the drive on
+  it. The console is not reset, so a multi-disc game can ask for its next
+  disc. The drive takes a few seconds to identify a disc, as on hardware.
+- **Restart** is a power cycle. The disc and memory card stay in.
+- Right-click a game to remove it from the list. The image is not deleted.
 
-While a text field in the pane has focus it takes the keyboard, so typing an
-address does not also press the pad buttons those keys are bound to. Esc, or
-a click on empty pane, hands the keyboard back.
+The list is `library.toml` and the pictures are in `covers/`, both next to
+`config.toml`.
 
-The status bar names the image in the drive, and the window title carries the
-disc's boot serial ("PS2e - SLPS-25418"): a PS2 disc has no printable game
-title on it, so the serial stands in for one.
+### Debug tools
+
+Only the page on screen is fed by the emulator, so the others cost nothing.
+While a text field there has focus it takes the keyboard, so typing an address
+does not press pad buttons. Esc, or a click on the game, gives it back.
+
+## Controls
 
 | Keys | |
 |---|---|
@@ -70,12 +60,13 @@ title on it, so the serial stands in for one.
 | 1 / 3 | L3 / R3 |
 | V / C | Start / Select |
 | F5 / F9 | Save / load state |
-| F11 / F12 | Fullscreen (Esc leaves) / screenshot |
+| Esc | Pause menu, or back |
+| F11 / F12 | Fullscreen / screenshot |
 
 A gamepad drives the same pad in parallel with the keyboard, so either can
 press any button. It is picked up automatically when one is plugged in.
 
-Settings > Input > Keyboard opens a controller diagram with a box against
+Settings > Controls > Change keys opens a controller diagram with a box against
 every button: click one and press a key to bind it. A key bound to two
 buttons is outlined in red, which is allowed but rarely meant. OK writes
 the bindings back and they persist with the rest of the settings.
@@ -84,10 +75,7 @@ The pad and the save/load shortcuts are also rebindable by hand; see the
 `[keys]`, `[pad]` and `[hotkeys]` tables under
 [Configuration](CONFIGURATION.md). Fullscreen and screenshot are fixed.
 
-A screenshot writes the displayed frame as `screenshot_<epoch>.bmp` in the
-working directory. Headless `--screenshot` picks its encoding from the
-extension instead, so it writes the same BMP for a `.bmp` path and a PNG
-for `.png`.
+F12 writes a PNG into `screenshots/` next to `config.toml`.
 
 Save states snapshot the whole machine to `state0.sst` next to
 `config.toml`, or wherever `state` points, zstd-compressed (about 13 MiB of

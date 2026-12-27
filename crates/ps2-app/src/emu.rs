@@ -251,6 +251,8 @@ pub struct WorkerConfig {
     pub cheats: Vec<Group>,
     pub debugger: Option<ps2_debug::DebugServer>,
     pub wait_debugger: bool,
+    /// Start running rather than wait for the game list to pick something.
+    pub running: bool,
     /// Video timing region the machine starts in; re-applied on reset.
     pub region: Region,
     pub volume: f32,
@@ -334,6 +336,7 @@ impl Worker {
         ctx: eframe::egui::Context,
     ) -> Self {
         let now = Instant::now();
+        let running = cfg.running;
         let mut worker = Self {
             sys,
             cfg,
@@ -341,9 +344,7 @@ impl Worker {
             rx,
             ctx,
             audio: None,
-            // Start running: the window exists to play, and a debugger that
-            // wants the reset vector uses --wait-debugger.
-            running: true,
+            running,
             debugger_seen: false,
             removed: None,
             cheats: Vec::new(),
@@ -438,7 +439,6 @@ impl Worker {
                     self.sys.step();
                 }
                 Command::Reset if !debugger_active => {
-                    self.running = false;
                     let name = self.disc_name.clone();
                     self.power_cycle();
                     self.publish_disc(name);
@@ -474,8 +474,8 @@ impl Worker {
                     let path = self.cfg.state_path.clone();
                     let outcome = match self.sys.save_state() {
                         Ok(data) => match crate::state::write(&path, &data) {
-                            Ok(len) => Ok(format!("state saved ({} MiB)", len / (1 << 20))),
-                            Err(e) => Err(format!("cannot write the state: {e}")),
+                            Ok(_) => Ok("State saved".to_string()),
+                            Err(e) => Err(format!("Cannot write the state: {e}")),
                         },
                         Err(e) => Err(e),
                     };
@@ -484,9 +484,9 @@ impl Worker {
                 Command::LoadState if !debugger_active => {
                     let path = self.cfg.state_path.clone();
                     let outcome = crate::state::read(&path)
-                        .map_err(|e| format!("cannot read the state: {e}"))
+                        .map_err(|e| format!("Cannot read the state: {e}"))
                         .and_then(|d| self.sys.load_state(&d))
-                        .map(|()| "state loaded".to_string());
+                        .map(|()| "State loaded".to_string());
                     self.report(outcome);
                 }
                 Command::Scan(req) => {

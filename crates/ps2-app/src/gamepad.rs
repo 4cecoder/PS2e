@@ -46,6 +46,12 @@ impl Gamepad {
         Some(Self { gilrs, map })
     }
 
+    /// The button with the console maker's logo, unless the config binds it.
+    pub fn guide(&self) -> bool {
+        self.map.iter().all(|(b, _)| *b != Button::Mode)
+            && self.gilrs.gamepads().any(|(_, pad)| pad.is_pressed(Button::Mode))
+    }
+
     /// Pad bits held on any connected gamepad, and the sticks of the first
     /// gamepad that has moved one off centre.
     pub fn poll(&mut self) -> (u16, [u8; 4]) {

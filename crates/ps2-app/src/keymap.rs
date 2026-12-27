@@ -386,8 +386,8 @@ impl Binder {
                     }
                     ui.separator();
                     ui.label(match self.armed {
-                        Some(i) => format!("press a key for {}  (Esc to cancel)", BUTTON_NAMES[i]),
-                        None => "click a box, then press the key to bind".to_string(),
+                        Some(i) => format!("Press a key for {} (Esc cancels)", BUTTON_NAMES[i]),
+                        None => "Click a box, then press the key for it".to_string(),
                     });
                 });
                 ui.separator();

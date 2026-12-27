@@ -25,10 +25,12 @@ mod emu;
 mod gamepad;
 mod json;
 mod keymap;
+mod library;
 mod pad;
 mod recomp;
 mod scan;
 mod state;
+mod theme;
 mod ui;
 
 use std::io::Write;
@@ -44,6 +46,8 @@ struct Args {
     cycles: Option<u64>,
     /// Force windowed mode even when `--cycles` is also given.
     window: bool,
+    /// Windowed: write a picture of every screen here, then exit.
+    ui_shots: Option<PathBuf>,
     log: Option<String>,
     /// Directory to dump EE/IOP RAM into after a headless run.
     dump: Option<String>,
@@ -138,6 +142,7 @@ fn parse_args() -> Result<Args, String> {
         bios: None,
         cycles: None,
         window: false,
+        ui_shots: None,
         log: None,
         dump: None,
         screenshot: None,
@@ -169,6 +174,7 @@ fn parse_args() -> Result<Args, String> {
                     Some(parse_cycle(&it.next().ok_or("--cycles needs a number")?)?);
             }
             "--window" => args.window = true,
+            "--ui-shots" => args.ui_shots = Some(it.next().ok_or("--ui-shots needs a directory")?.into()),
             "--log" => args.log = Some(it.next().ok_or("--log needs a filter")?),
             "--dump" => args.dump = Some(it.next().ok_or("--dump needs a directory")?),
             "--screenshot" => args.screenshot = Some(it.next().ok_or("--screenshot needs a path")?),
@@ -229,6 +235,8 @@ fn parse_args() -> Result<Args, String> {
                      --bios           BIOS image (default assets/SCPH-50000.bin)\n\
                      --cycles         EE cycles to run headlessly, then exit\n\
                      --window         open a window even when --cycles is given\n\
+                     --ui-shots       open every screen of the window, write a PNG of\n\
+                     \x20                each into a directory, exit\n\
                      --log            tracing filter, e.g. 'info,ps2_core::tty=debug'\n\
                      --dump           directory for EE/IOP RAM dumps after a headless run\n\
                      --screenshot     write the final framebuffer, .bmp or .png (headless)\n\
@@ -247,7 +255,7 @@ fn parse_args() -> Result<Args, String> {
                      --memcard        card image to load/persist (created if missing)\n\
                      --disc           disc image (2048-byte-sector ISO), streamed\n\
                      --cheats         apply <disc>.pnach next to the image (headless and\n\
-                     \x20                --control-port; the window has a checkbox instead)\n\
+                     \x20                --control-port; the window has a switch instead)\n\
                      --insert         open the drive and close it on a new image,\n\
                      \x20                <path>@<cycle> (headless)\n\
                      --save-state     write a save state, <path>@<cycle> (headless)\n\
@@ -284,6 +292,7 @@ fn parse_args() -> Result<Args, String> {
         let batch_only = [
             ("--cycles", args.cycles.is_some()),
             ("--window", args.window),
+            ("--ui-shots", args.ui_shots.is_some()),
             ("--dump", args.dump.is_some()),
             ("--screenshot", args.screenshot.is_some()),
             ("--screenshot-every", args.screenshot_every.is_some()),
@@ -552,6 +561,10 @@ fn run_windowed(
         renderer: eframe::Renderer::Wgpu,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([cfg.window_width, cfg.window_height])
+            .with_min_inner_size([720.0, 480.0])
+            // A tour of the screens should not take the keyboard from
+            // whatever is being typed into.
+            .with_active(args.ui_shots.is_none())
             .with_title(ui::WINDOW_TITLE),
         ..Default::default()
     };
@@ -559,6 +572,10 @@ fn run_windowed(
     let disc_path = args.disc.as_deref().map(PathBuf::from);
     let disc_name = disc_path.as_deref().map(emu::disc_name);
     let state_path = cfg.state_path(cfg_path.as_ref());
+    // With nothing to run, the window opens on the game list instead of
+    // starting the BIOS behind it.
+    let playing = disc_path.is_some() || debugger.is_some() || args.load_state.is_some();
+    let ui_shots = args.ui_shots;
 
     let result = eframe::run_native(
         ui::WINDOW_TITLE,
@@ -571,13 +588,15 @@ fn run_windowed(
                 cheats,
                 debugger,
                 wait_debugger,
+                running: playing,
                 region,
                 volume: cfg.volume,
             };
             let emu = emu::spawn(sys, worker_cfg, cc.egui_ctx.clone());
             let render_state = cc.wgpu_render_state.as_ref().expect("the wgpu renderer is selected");
             display::init(render_state);
-            Ok(Box::new(ui::App::new(emu, cfg, cfg_path, disc_path.as_deref())))
+            theme::install(&cc.egui_ctx);
+            Ok(Box::new(ui::App::new(emu, cfg, cfg_path, disc_path.as_deref(), playing, ui_shots)))
         }),
     );
     match result {
@@ -907,7 +926,7 @@ pub(crate) fn png_bytes(w: u32, h: u32, rgba: &[u8]) -> std::io::Result<Vec<u8>>
     Ok(out)
 }
 
-fn write_png(path: &str, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_png(path: &str, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, png_bytes(w, h, rgba)?)
 }
 

@@ -32,6 +32,7 @@ who port or decompile PS2 games. Take anything here that is useful.
 | [Faster software drawing](#10-faster-software-drawing) | Yes, same pixels | Tests | Kept |
 | [16-bit frames and Z buffers](#11-16-bit-frames-and-z-buffers) | Yes | Documented | Kept |
 | [Voice loop address](#12-voice-loop-address) | Yes | Observed | Kept |
+| [Window design](#13-window-design) | No | Pictures | Kept |
 | Timer interrupt on every match | Yes | Contradicted | **Dropped** |
 | EE access to `0x1D000000` | Yes | One write seen | **Not included** |
 | Tests, hooks and docs | No | | Kept |
@@ -145,6 +146,16 @@ who port or decompile PS2 games. Take anything here that is useful.
   to see the second half playing, did not refill it. The title music of *Ed,
   Edd n Eddy: The Mis-Edventures* repeated its first second for 29 seconds.
 - **Test:** `cargo test -p ps2-core a_loop_address_written_before_key_on`
+
+### 13. Window design
+
+- **What:** a game list, a full-window picture, a pause menu and a settings
+  window replace the menu bar, status bar and side pane. The debug tools open
+  beside the game when asked for.
+- **Where:** `ps2-app/src/ui/` (one file per screen), `theme.rs`, `library.rs`.
+- **Check:** `ps2e --disc <image> --ui-shots <dir>` writes a picture of every
+  screen.
+- **Font:** Inter, under the SIL Open Font License in `assets/inter/`.
 
 ## Answers to the review of pull request 1
 
