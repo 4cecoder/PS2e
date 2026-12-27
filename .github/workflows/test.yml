@@ -8,7 +8,7 @@ name: Test
 # tools/ci_scope.sh holds the rules. A manual run is always deep.
 #
 # deinterlace_full_frame_cost is skipped because it measures time, which shared
-# machines cannot do reliably. The push hook runs it.
+# machines cannot do reliably. A plain `cargo test` runs it.
 on:
   push:
     branches: ['**']
