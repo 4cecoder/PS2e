@@ -2112,8 +2112,12 @@ mod tests {
             gs.write_reg(0x4E, 40); // ZBUF_1: zbp 40, PSMZ32
             gs.write_reg(0x40, (255u64 << 16) | (255u64 << 48)); // SCISSOR_1: 0..255 x 0..255
             gs.write_reg(0x18, 0); // XYOFFSET_1: none
-            // TEX0_1: tbp 3000, tbw 1, PSMCT32, 64x64, TCC, MODULATE.
-            gs.write_reg(0x06, 3000 | (1 << 14) | (6 << 26) | (6 << 30) | (1 << 34));
+            // TEX0_1: tbp 3000, 64x64, TCC, MODULATE; PSMCT32 with tbw 1, or
+            // PSMT4 with tbw 2 and the texture's first texels for a palette.
+            let format = if pass & 64 != 0 { (2 << 14) | (0x14 << 20) | (3000 << 37) | (1 << 61) } else { 1 << 14 };
+            gs.write_reg(0x06, 3000 | format | (6 << 26) | (6 << 30) | (1 << 34));
+            let fge = pass & 32 != 0;
+            gs.write_reg(0x3D, 0x51_6891); // FOGCOL
             gs.write_reg(0x42, 0x44); // ALPHA_1: (Cs - Cd) * As + Cd
             // ST and Q for one vertex: S/Q and T/Q over about three texture
             // widths, and now and then Q = 0.
@@ -2132,6 +2136,7 @@ mod tests {
                     0
                 };
                 gs.write_reg(0x01, rnd(1 << 32) | q);
+                gs.write_reg(0x0A, rnd(256) << 56); // FOG
                 gs.write_reg(0x03, rnd(64 * 16 * 3) | (rnd(64 * 16 * 3) << 16));
                 gs.write_reg(0x05, x | (y << 16) | (rnd(1 << 32) << 32));
             };
@@ -2141,7 +2146,7 @@ mod tests {
             // failure, GEQUAL Z test.
             let test = if ate { 1 | (6 << 1) | (0x40 << 4) | (1 << 12) } else { 0 };
             gs.write_reg(0x47, test | if zte { (1 << 16) | (2 << 17) } else { 0 });
-            let attrs = (1 << 4) | ((!stq as u64) << 8) | ((abe as u64) << 6); // TME, FST, ABE
+            let attrs = (1 << 4) | ((!stq as u64) << 8) | ((abe as u64) << 6) | ((fge as u64) << 5); // TME, FST, ABE, FGE
             for _ in 0..24 {
                 match kind {
                     "gouraud triangles" => {
@@ -2190,13 +2195,13 @@ mod tests {
         };
         let mut wrong = Vec::new();
         for stq in [false, true] {
-            for pass in 0..32 {
+            for pass in (0..64).chain((64..128).step_by(9)) {
                 for kind in ["gouraud triangles", "sprite-like quads", "textured sprites", "untextured sprites"] {
                     let (fast, generic) = (scene(false, pass, kind, stq), scene(true, pass, kind, stq));
                     let n = fast.iter().zip(generic.iter()).filter(|(a, b)| a != b).count();
                     if n > 0 {
                         let by = if stq { "STQ" } else { "UV" };
-                        wrong.push(format!("{kind} by {by}, pass {pass:#07b} (masked alpha, ZTE ATE ABE bilinear): {n} bytes differ"));
+                        wrong.push(format!("{kind} by {by}, pass {pass:#09b} (PSMT4, fog, masked alpha, ZTE ATE ABE bilinear): {n} bytes differ"));
                     }
                 }
             }

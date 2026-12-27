@@ -1109,14 +1109,16 @@ impl SoftRaster {
         }
         let clut_off = if env.tme && env.tex.clut_bits != 0 { self.refresh_clut(host, &env.tex) } else { 0 };
         let z_touched = env.zte && !(env.ztst == 1 && env.zmsk);
-        // Fogging is only implemented on the generic per-pixel path.
-        let loops = env.fbmsk == 0 && !env.fge && !self.generic_only;
+        // Of the row loops only the triangle one knows fog.
+        let loops = env.fbmsk == 0 && !self.generic_only;
+        let fast_tri = loops && env.tme && env.tfx == 0;
+        let loops = loops && !env.fge;
         let fast = loops && env.tme && env.tfx == 0;
         let fast_decal = loops && env.tme && env.tfx == 1;
         // Z may be written (ALWAYS) but never tested; the alpha test on a
         // flat colour is decided once per row by the loop itself.
         let flat_fill = loops && !env.tme && (!z_touched || env.ztst == 1);
-        PixelPipe { env, z_touched, clut_off, fast, fast_decal, flat_fill }
+        PixelPipe { env, z_touched, clut_off, fast, fast_tri, fast_decal, flat_fill }
     }
 
     /// Rasterizer geometry for `shape` under `pipe`: the queued primitive,
@@ -1838,9 +1840,9 @@ impl Painter<'_> {
             } else {
                 SpanUv::Linear { u: acc[P_U], du: g.planes.dx[P_U], v: acc[P_V], dv: g.planes.dx[P_V] }
             };
-            if pipe.fast {
+            if pipe.fast_tri {
                 let args = FastTri { row: &row, xs, xe, acc, d: &g.planes.dx, uv };
-                if self.sprite_like_tri_row(&args) {
+                if pipe.fast && self.sprite_like_tri_row(&args) {
                     continue;
                 }
                 let div = matches!(uv, SpanUv::Divide { .. });
@@ -1983,14 +1985,16 @@ impl Painter<'_> {
         // texture rows and is magnified (it decodes each texel once); a
         // mapping that walks v along the row, or a minified one that skips
         // texels, would refill the 32-texel chunks every few pixels, so
-        // those sample VRAM directly.
+        // those sample VRAM directly. So does a span too short to use up
+        // the chunks it would decode, as in a scene of small triangles.
+        const SHORT_SPAN: i64 = 24;
         let direct = {
             let span = (a.xe - a.xs) as i64;
             let mut end = a.uv;
             end.step(span);
             let (us, vs) = a.uv.uv(&pipe.tex);
             let (ue, ve) = end.uv(&pipe.tex);
-            (ve as i64 - vs as i64).abs() >= 256 || (ue as i64 - us as i64).abs() > 256 * (2 * span + 8)
+            span < SHORT_SPAN || (ve as i64 - vs as i64).abs() >= 256 || (ue as i64 - us as i64).abs() > 256 * (2 * span + 8)
         };
         for px in a.xs..=a.xe {
             let (u, v) = if DIV {
@@ -2010,7 +2014,7 @@ impl Painter<'_> {
                 self.cached_texel(0, u >> 8, v >> 8)
             };
             let (cr, cg, cb, ca) = (plane_u8(acc[0]), plane_u8(acc[1]), plane_u8(acc[2]), plane_u8(acc[3]));
-            let z = plane_z(acc[P_Z]) & pipe.zmask;
+            let (z, f) = (plane_z(acc[P_Z]) & pipe.zmask, plane_u8(acc[P_F]));
             plane_step(&mut acc, d, 1);
             let ta = texel >> 24;
             let a8 = if tcc { ((ta * ca) >> 7).min(255) } else { ca };
@@ -2053,6 +2057,9 @@ impl Painter<'_> {
                 }
             }
             let mut out = Modulate::new(cr, cg, cb, ca, tcc).apply(texel);
+            if pipe.fge {
+                out = fog(out, pipe.fogcol, f);
+            }
             let fb_off = (row.fb_base + layout::col_off32(y, px as u32, false)) & canvas.mask();
             let dst = if ABE || fb24 || keep_dst_alpha { canvas.rd32(fb_off) } else { 0 };
             if ABE {
@@ -2845,6 +2852,17 @@ impl Painter<'_> {
                     clut[cv.rd8((r1 + layout::col_off8(v1, u1)) & m) as usize],
                 ]
             }
+            PSMT4 => {
+                let at = |v: u32| (layout::row_base4(tbp, tbw, v), layout::col_row4(v));
+                let ((b0, r0), (b1, r1)) = (at(v0), at(v1));
+                let (clut, first) = (self.clut, self.pipe.tex.clut_base);
+                let get = |base: usize, row: &[u16; 128], u: u32| {
+                    let i = base + (u >> 7) as usize * 16384 + row[(u & 127) as usize] as usize;
+                    let b = cv.rd8((i >> 1) & m);
+                    clut[(b >> ((i & 1) * 4) & 0xF) as usize + first]
+                };
+                [get(b0, r0, u0), get(b0, r0, u1), get(b1, r1, u0), get(b1, r1, u1)]
+            }
             PSMCT32 => {
                 let (r0, r1) = (layout::row_base32(tbp, tbw, v0, false), layout::row_base32(tbp, tbw, v1, false));
                 [
@@ -3217,6 +3235,16 @@ impl Modulate {
     }
 }
 
+/// Fade the RGB of `c` to `fogcol` as `f` falls, two channels to a
+/// multiply; alpha is kept. The same rounding as the per-pixel path's.
+#[inline(always)]
+fn fog(c: u32, fogcol: u32, f: u32) -> u32 {
+    let g = 0xFF - f;
+    let rb = ((c & 0xFF_00FF) * f + (fogcol & 0xFF_00FF) * g) >> 8 & 0xFF_00FF;
+    let gr = ((c >> 8 & 0xFF) * f + (fogcol >> 8 & 0xFF) * g) & 0xFF00;
+    c & 0xFF00_0000 | rb | gr
+}
+
 /// A primitive's drawing environment as this rasterizer runs it: the
 /// register decode plus what the row loops derive from it once. Reads of
 /// the register fields go through `Deref`, so the loops need not care
@@ -3230,9 +3258,10 @@ struct PixelPipe {
     /// Offset of this primitive's palette block in [`ClutPool`].
     clut_off: u32,
     /// Textured MODULATE drawing without a frame mask: eligible for the
-    /// specialised row loops (`Painter::fast_sprite_row`,
-    /// `Painter::fast_tri_row`).
+    /// sprite row loop (`Painter::fast_sprite_row`).
     fast: bool,
+    /// As `fast`, fogged or not: eligible for `Painter::fast_tri_row`.
+    fast_tri: bool,
     /// As `fast`, but the texture function is DECAL: the texel replaces the
     /// vertex colour instead of scaling it. Sprites only — the triangle
     /// loops still take MODULATE alone.
