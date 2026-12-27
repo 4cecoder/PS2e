@@ -1,5 +1,7 @@
 # Hardware notes from BIOS bring-up
 
+[Docs index](README.md)
+
 Empirically derived facts, found by tracing SCPH-50000 execution and
 disassembling the code at hang sites. Useful both for this emulator and for
 the BIOS reimplementation project (`PS2BiosRebuild`).

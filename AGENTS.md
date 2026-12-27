@@ -1,5 +1,8 @@
 # Development rules
 
+Read [docs/RULES.md](docs/RULES.md) before changing code. The comment style is
+below.
+
 ## Comment style
 
 - Write code comments in English. Explain why, not what; skip comments on

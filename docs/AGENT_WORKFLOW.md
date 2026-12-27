@@ -1,5 +1,7 @@
 # AI-Agent & Automated Reverse-Engineering Workflow
 
+[Docs index](README.md)
+
 `PS2e` includes a deterministic, lockstep control protocol (`ps2e --control-port <port>`) and a zero-dependency Rust CLI (`ps2ctl`) designed so both developers and AI agents can boot, inspect, debug, checkpoint, and visually verify **any** PlayStation 2 game without fragile GUI automation.
 
 Run `ps2ctl --agent-guide` at any time to print a compact quick-reference playbook directly to stdout.

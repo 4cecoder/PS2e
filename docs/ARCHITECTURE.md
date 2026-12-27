@@ -1,5 +1,7 @@
 # PS2e Architecture
 
+[Docs index](README.md)
+
 PS2 (PlayStation 2) emulator in Rust. Follows the structure and philosophy of
 the sibling project PS1e: lightweight, component-oriented like the real
 hardware, and designed as a bring-up/verification tool for the custom BIOS
