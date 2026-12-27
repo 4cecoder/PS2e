@@ -82,6 +82,7 @@ pub extern "C" fn wr64(bus: *mut Bus, addr: u32, v: u64) {
     unsafe { (*bus).write64(addr, v) }
 }
 /// cvt.w.s with the interpreter's saturation (NaN -> 0).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub extern "C" fn cvt_w_s(bits: u32) -> u32 {
     let a = f32::from_bits(bits);
     let v = if a >= 2147483647.0 {

@@ -29,6 +29,7 @@ who port or decompile PS2 games. Take anything here that is useful.
 | [Timer flags need their interrupt enabled](#7-timer-flags-need-their-interrupt-enabled) | Yes | Observed | Kept |
 | [VU branch after a run of writes](#8-vu-branch-after-a-run-of-writes) | Yes | Observed | Kept |
 | [VU constant and divide timing](#9-vu-constant-and-divide-timing) | Yes | Observed | Kept |
+| [Faster software drawing](#10-faster-software-drawing) | Yes, same pixels | Tests | Kept |
 | Timer interrupt on every match | Yes | Contradicted | **Dropped** |
 | EE access to `0x1D000000` | Yes | One write seen | **Not included** |
 | Tests, hooks and docs | No | | Kept |
@@ -109,6 +110,20 @@ who port or decompile PS2 games. Take anything here that is useful.
   characters, then draws them with every triangle stretched. See the
   [hardware notes](hw-notes.md).
 - **Test:** `cargo test -p ps2-core --features jit vu1`
+
+### 10. Faster software drawing
+
+- **What:** fogged triangles, 4-bit textures and frames with only their alpha
+  masked use the fast row loops. An upload flushes the queue only when it
+  touches memory the queue uses. Triangle setup divides in 64 bits.
+- **Why:** 3D scenes used the slow per-pixel path. The first level of Ed, Edd n
+  Eddy went from 10 to 15 frames per second on a 32-thread PC.
+- **Evidence:** the output is byte for byte the same.
+  `row_loops_match_the_per_pixel_pipeline` compares the loops, and
+  `uploads_between_draws_do_not_change_the_picture` compares the queue.
+- **Test:** `cargo test -p ps2-core gs::`
+- **Limits:** still far from full speed in 3D scenes. Drawing on the GPU is the
+  next step.
 
 ## Answers to the review of pull request 1
 
