@@ -211,6 +211,10 @@ pub fn pair(ops: &mut Ops, pc: u16, upper: u32, lower: u32, hz: Hazard) {
     if !ibit && lower_reads_flags(lower) {
         flag_load(ops);
     }
+    let waits = !ibit && crate::vu1::uses_divider(lower);
+    if waits || reads_q(upper) {
+        q_arrive(ops, waits);
+    }
     if !upper_is_nop(upper) && !upper_native(ops, upper) {
         call_upper(ops, pc, upper);
     }
@@ -241,6 +245,22 @@ fn flag_slot(ops: &mut Ops) {
     a64!(ops ; and w9, w9, 3);
     imm32(ops, 10, flag_pipe_off() as u32);
     a64!(ops ; add x10, x19, x10 ; add x10, x10, x9, lsl 2);
+}
+
+/// Move the divide in flight into Q: when it is due, or at once with
+/// `wait`.
+fn q_arrive(ops: &mut Ops, wait: bool) {
+    ldb(ops, 9, q_pending_off());
+    a64!(ops ; cbz w9, >done);
+    if !wait {
+        ldw(ops, 9, flag_cycle_off());
+        ldw(ops, 10, q_ready_off());
+        a64!(ops ; subs w9, w9, w10 ; b.mi >done);
+    }
+    ldw(ops, 9, q_next_off());
+    stw(ops, 9, q_off());
+    stb_zero(ops, q_pending_off());
+    a64!(ops ; done:);
 }
 
 /// The flag readers see what the pipeline held four pairs ago.

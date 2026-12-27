@@ -193,6 +193,7 @@ pub fn run(vu: &mut Vu1, gs: &mut GsFront, gif: &mut Gif, start: u16) {
         jit.blocks_run += 1;
         budget = budget.saturating_sub(status & !(ST_END | ST_BAIL));
         if status & ST_END != 0 {
+            vu.q_finish();
             break;
         }
         if status & ST_BAIL != 0 {

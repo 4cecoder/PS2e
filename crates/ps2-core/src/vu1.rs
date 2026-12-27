@@ -45,6 +45,15 @@ pub struct Vu1 {
     #[serde(skip)]
     warned_ops: std::collections::HashSet<(u8, u8)>,
     pub(crate) q: f32,
+    /// A divide's result on its way to `q`: readers still see the old one
+    /// until `flag_cycle` reaches `q_ready`. No program ends with one in
+    /// flight, so it is not saved.
+    #[serde(skip)]
+    pub(crate) q_next: f32,
+    #[serde(skip)]
+    pub(crate) q_ready: u32,
+    #[serde(skip)]
+    pub(crate) q_pending: bool,
     pub(crate) i: f32,
     pub(crate) r: u32,
     /// P register (EFU result, VU1 only). Stub: whatever was last set.
@@ -130,6 +139,9 @@ impl Vu1 {
             pc_mask: (MICRO_SIZE / 8 - 1) as u16,
             warned_ops: std::collections::HashSet::new(),
             q: 0.0,
+            q_next: 0.0,
+            q_ready: 0,
+            q_pending: false,
             i: 0.0,
             r: 0,
             p: 0.0,
@@ -238,6 +250,8 @@ impl Vu1 {
             }
             _ => self.exec_upper(0, instr),
         }
+        // Macro mode does not model the divider's delay.
+        self.q_finish();
     }
 
     // --- register helpers ------------------------------------------------
@@ -462,6 +476,11 @@ impl Vu1 {
             let lower = u32::from_le_bytes(self.micro[a..a + 4].try_into().unwrap());
             let upper = u32::from_le_bytes(self.micro[a + 4..a + 8].try_into().unwrap());
             let next = branch.take();
+            if upper & (1 << 31) == 0 && uses_divider(lower) {
+                self.q_finish();
+            } else {
+                self.q_arrive();
+            }
             self.exec_upper(pc, upper);
             if upper & (1 << 31) != 0 {
                 // I bit: the lower slot holds a 32-bit constant for I. The
@@ -482,6 +501,7 @@ impl Vu1 {
             if end_after >= 0 {
                 end_after -= 1;
                 if end_after < 0 {
+                    self.q_finish();
                     self.next_pc = pc;
                     return;
                 }
@@ -491,7 +511,33 @@ impl Vu1 {
             }
         }
         warn!(target: "ps2_core::vu1", start, "VU1 program hit its iteration limit");
+        self.q_finish();
         self.next_pc = pc;
+    }
+
+    // --- the divider -----------------------------------------------------
+
+    /// Start a divide whose result reaches `q` in `cycles`, counting one
+    /// cycle per pair as the flag pipeline does.
+    fn q_start(&mut self, v: f32, cycles: u32) {
+        self.q_next = Self::vu_num(v);
+        self.q_ready = self.flag_cycle.wrapping_add(cycles);
+        self.q_pending = true;
+    }
+
+    /// Deliver a divide that is due.
+    fn q_arrive(&mut self) {
+        if self.q_pending && self.flag_cycle.wrapping_sub(self.q_ready) as i32 >= 0 {
+            self.q_finish();
+        }
+    }
+
+    /// Wait for the divide in flight, if any.
+    pub(crate) fn q_finish(&mut self) {
+        if self.q_pending {
+            self.q = self.q_next;
+            self.q_pending = false;
+        }
     }
 
     // --- upper pipeline --------------------------------------------------
@@ -959,7 +1005,7 @@ impl Vu1 {
                 // DIV: division by zero saturates instead of producing inf.
                 let n = f32::from_bits(self.vf[is & 0x1F][fsf]);
                 let d = f32::from_bits(self.vf[it & 0x1F][ftf]);
-                self.q = Self::vu_num(if d == 0.0 {
+                self.q_start(if d == 0.0 {
                     if n.is_sign_negative() != d.is_sign_negative() {
                         -f32::MAX
                     } else {
@@ -967,21 +1013,21 @@ impl Vu1 {
                     }
                 } else {
                     n / d
-                });
+                }, 7);
             }
             0x39 => {
                 // SQRT
                 let d = f32::from_bits(self.vf[it & 0x1F][ftf]);
-                self.q = Self::vu_num(d.abs().sqrt());
+                self.q_start(d.abs().sqrt(), 7);
             }
             0x3A => {
                 // RSQRT
                 let n = f32::from_bits(self.vf[is & 0x1F][fsf]);
                 let d = f32::from_bits(self.vf[it & 0x1F][ftf]);
                 let r = d.abs().sqrt();
-                self.q = Self::vu_num(if r == 0.0 { f32::MAX.copysign(n) } else { n / r });
+                self.q_start(if r == 0.0 { f32::MAX.copysign(n) } else { n / r }, 13);
             }
-            0x3B => {} // WAITQ: Q has no latency here
+            0x3B => {} // WAITQ: the wait happens before the pair runs
             0x3C => {
                 // MTIR
                 self.vi_write(it, self.vf[is & 0x1F][fsf] as u16);
@@ -1114,6 +1160,12 @@ impl Vu1 {
         trace!(target: "ps2_core::vu1", start, "XGKICK reached the scan limit without EOP; resetting");
         gif.reset_path();
     }
+}
+
+/// DIV, SQRT, RSQRT and WAITQ hold their pair back until the divider is
+/// free, so the upper instruction beside them already sees its result.
+pub(crate) fn uses_divider(lower: u32) -> bool {
+    lower >> 25 == 0x40 && lower & 0x3C == 0x3C && (0x38..=0x3B).contains(&((lower & 3) | ((lower >> 4) & 0x7C)))
 }
 
 /// FTOI with the hardware's saturating conversion.
@@ -1294,6 +1346,50 @@ mod tests {
             ],
         );
         assert_eq!(vu.vf[31][..3], [1, 0x1000_0000, 0xE]);
+    }
+
+    /// `DIV Q, vf00w, vf<ft>w`.
+    fn div(ft: u32) -> u32 {
+        (0x40 << 25) | (0xF << 21) | (ft << 16) | (0xE << 6) | 0x3C
+    }
+
+    /// Runs `pairs`, with vf01 = 1 and 1/2, 1/4 the results of `div(2)`,
+    /// `div(3)`; returns vf10, vf11, vf12.
+    fn run_div(pairs: &[(u32, u32)]) -> [f32; 3] {
+        let mut vu = Vu1::new();
+        for (r, v) in [(1, 1.0f32), (2, 2.0), (3, 4.0)] {
+            vu.vf[r] = [v.to_bits(); 4];
+        }
+        let mut p = pairs.to_vec();
+        p.extend([(1 << 30 | 0x2FF, 0x8000_033C), (0x2FF, 0x8000_033C)]);
+        run_prog(&mut vu, &p);
+        [10, 11, 12].map(|r| f32::from_bits(vu.vf[r][0]))
+    }
+
+    /// `MULq.xyzw vf<fd>, vf01, Q`.
+    fn mulq(fd: u32) -> u32 {
+        (0xF << 21) | (1 << 11) | (fd << 6) | 0x1C
+    }
+
+    #[test]
+    fn a_divide_takes_seven_cycles() {
+        const N: (u32, u32) = (0x2FF, 0x8000_033C);
+        // How Ed, Edd n Eddy projects vertices: the next divide starts
+        // while the last result is still in use.
+        let got = run_div(&[
+            (0x2FF, div(2)), N, N, N, N, N, N,
+            (mulq(10), div(3)), N, N, N, N, N,
+            (mulq(11), 0x8000_033C),
+            (mulq(12), 0x8000_033C),
+        ]);
+        assert_eq!(got, [0.5, 0.5, 0.25]);
+    }
+
+    #[test]
+    fn waitq_and_a_second_divide_wait_for_the_first() {
+        const WAITQ: u32 = (0x40 << 25) | (0xE << 6) | 0x3F;
+        let got = run_div(&[(0x2FF, div(2)), (mulq(10), WAITQ), (0x2FF, div(3)), (mulq(11), div(2)), (mulq(12), WAITQ)]);
+        assert_eq!(got, [0.5, 0.25, 0.5]);
     }
 
     #[test]

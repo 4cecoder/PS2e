@@ -175,6 +175,23 @@ pub fn vf_off(r: u32) -> i32 {
 pub fn acc_off() -> i32 {
     offset_of!(Vu1, acc) as i32
 }
+pub fn q_next_off() -> i32 {
+    offset_of!(Vu1, q_next) as i32
+}
+pub fn q_ready_off() -> i32 {
+    offset_of!(Vu1, q_ready) as i32
+}
+pub fn q_pending_off() -> i32 {
+    offset_of!(Vu1, q_pending) as i32
+}
+
+/// Whether an upper instruction reads Q: the same five table slots in the
+/// plain table and in the A-suffixed one.
+pub fn reads_q(upper: u32) -> bool {
+    let op = upper & 0x3F;
+    let slot = if op >= 0x3C { (upper & 3) | ((upper >> 4) & 0x7C) } else { op };
+    matches!(slot, 0x1C | 0x20 | 0x21 | 0x24 | 0x25)
+}
 pub fn q_off() -> i32 {
     offset_of!(Vu1, q) as i32
 }

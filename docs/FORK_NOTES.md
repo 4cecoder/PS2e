@@ -28,6 +28,7 @@ who port or decompile PS2 games. Take anything here that is useful.
 | [ARM recompilers](#6-arm-recompilers) | Yes | Tests | Kept |
 | [Timer flags need their interrupt enabled](#7-timer-flags-need-their-interrupt-enabled) | Yes | Observed | Kept |
 | [VU branch after a run of writes](#8-vu-branch-after-a-run-of-writes) | Yes | Observed | Kept |
+| [VU constant and divide timing](#9-vu-constant-and-divide-timing) | Yes | Observed | Kept |
 | Timer interrupt on every match | Yes | Contradicted | **Dropped** |
 | EE access to `0x1D000000` | Yes | One write seen | **Not included** |
 | Tests, hooks and docs | No | | Kept |
@@ -99,6 +100,15 @@ who port or decompile PS2 games. Take anything here that is useful.
 - **Evidence:** observed. In Ed, Edd n Eddy a vertex loop never ended, so the
   first level was a black screen. See the [hardware notes](hw-notes.md).
 - **Test:** `cargo test -p ps2-core --features jit vu1_jit`
+
+### 9. VU constant and divide timing
+
+- **What:** an `I`-bit constant reaches the next pair, not the one beside it.
+  A divide's result reaches `Q` after 7 cycles (13 for `RSQRT`), not at once.
+- **Evidence:** observed. Without these, Ed, Edd n Eddy draws no ground, sky or
+  characters, then draws them with every triangle stretched. See the
+  [hardware notes](hw-notes.md).
+- **Test:** `cargo test -p ps2-core --features jit vu1`
 
 ## Answers to the review of pull request 1
 

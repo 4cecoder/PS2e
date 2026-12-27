@@ -385,6 +385,41 @@ fn random_lower_pipeline_programs_agree() {
 /// IOR, MOVE and XITOP are emitted natively. A uniform 32-bit draw reaches
 /// it once in 128, too rarely to cover 64 sub-opcodes, so pin the opcode
 /// and fuzz the rest.
+/// Divides, WAITQ and Q readers at every distance from each other, with
+/// branches so a result is also in flight from one block to the next.
+#[test]
+fn random_divide_programs_agree() {
+    let mut seed = 0x51_7C_C1_B7_27_22_0A_95u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..rounds(200) {
+        let mut p: Vec<(u32, u32)> = Vec::new();
+        while p.len() < 60 {
+            let n = next();
+            let (fs, ft, fd) = ((n >> 8) as u32 & 31, (n >> 16) as u32 & 31, (n >> 24) as u32 & 31);
+            let u = match n & 7 {
+                0..=2 => upper([0x1C, 0x20, 0x21, 0x24, 0x25][(n >> 32) as usize % 5], 0xF, ft, fs, fd),
+                3 => (0xF << 21) | (fs << 11) | (7 << 6) | 0x3C, // MULAq ACC, vf<fs>, Q
+                _ => NOP_UPPER,
+            };
+            let l = match (n >> 40) & 15 {
+                // DIV, SQRT, RSQRT, WAITQ: id2 0x38..=0x3B.
+                k @ 0..=3 => (0x40 << 25) | ((n >> 44) as u32 & 0xF) << 21 | (ft << 16) | (fs << 11) | (0xE << 6) | 0x3C | k as u32,
+                4 if p.last().is_some_and(|q: &(u32, u32)| !super::shared::is_branch(q.1)) => (0x20 << 25) | 1, // B to the pair after its delay slot
+                _ => NOP_LOWER,
+            };
+            p.push((u, l));
+        }
+        p.push((NOP_UPPER, NOP_LOWER));
+        p.push(END);
+        agree(&p);
+    }
+}
+
 #[test]
 fn random_lower_special_programs_agree() {
     let mut seed = 0x2545_F491_4F6C_DD1Du64;

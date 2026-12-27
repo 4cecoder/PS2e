@@ -145,6 +145,17 @@ the BIOS reimplementation project (`PS2BiosRebuild`).
   Loading `I` first shifts the tag by one word, and the ground, sky and
   characters are not drawn.
 
+## VU divide timing
+
+- `DIV` and `SQRT` take 7 cycles, `RSQRT` 13. Until then, readers of `Q` see
+  the **previous** result.
+- `WAITQ`, or another divide, holds its whole pair until the result arrives.
+- **Seen in:** Ed, Edd n Eddy: The Mis-Edventures (SLUS-21260). It starts the
+  next vertex's divide while it still uses the last one. Delivering `Q` at once
+  divides each vertex by its neighbour's depth, which stretches every triangle.
+- **Limit:** PS2e counts one cycle per pair and does not add FMAC stalls. `P`
+  (the EFU result) still arrives at once.
+
 ## EE timers (learned during OSDSYS bring-up)
 
 - Tn_MODE: bits 0-1 CLKS, bit 7 CUE (count enable), bit 8 CMPE (compare
