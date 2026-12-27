@@ -11,8 +11,8 @@ pub mod gif;
 pub mod gs;
 pub mod iop;
 pub mod ipu;
-/// Executable memory for the recompilers (x86-64 native builds only).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+/// Executable memory for the recompilers (native builds only).
+#[cfg(any_jit)]
 pub(crate) mod jit_arena;
 pub mod probe;
 pub mod prof;
@@ -21,8 +21,8 @@ pub mod spu2;
 pub mod timers;
 pub mod vif;
 pub mod vu1;
-/// VU1 dynamic recompiler (x86-64 native builds only).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+/// VU1 dynamic recompiler (native builds only).
+#[cfg(vu1_jit)]
 pub mod vu1_jit;
 
 use bus::Bus;
@@ -160,11 +160,11 @@ pub struct Ps2System {
     frame_pos: u64,
     /// EE recompiler; `None` runs the interpreter. Translated code is not
     /// state: a load starts from an empty cache.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(ee_jit)]
     #[serde(skip)]
     jit: Option<ee::jit::Jit>,
     /// IOP recompiler; `None` runs the interpreter.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(iop_jit)]
     #[serde(skip)]
     iop_jit: Option<iop::jit::Jit>,
     /// Cheats applied at each vertical blank. Host configuration rather
@@ -221,47 +221,45 @@ impl Ps2System {
     /// old machine was already running on.
     fn build(bios: Box<[u8]>, gs_threaded: bool, region: Region) -> Result<Self, String> {
         // `mut` only for the recompiler hand-off just below it.
-        #[cfg_attr(not(all(feature = "jit", target_arch = "x86_64")), allow(unused_mut))]
+        #[cfg_attr(not(vu1_jit), allow(unused_mut))]
         let mut sys = Self {
             ee: ee::Cpu::new(),
             iop: iop::Cpu::new(),
             bus: Bus::with_bios(bios, gs_threaded, region),
             cycles: 0,
             frame_pos: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(ee_jit)]
             jit: Some(ee::jit::Jit::new().map_err(|e| format!("cannot allocate JIT arena: {e}"))?),
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(iop_jit)]
             iop_jit: Some(
                 iop::jit::Jit::new().map_err(|e| format!("cannot allocate JIT arena: {e}"))?,
             ),
             cheats: cheats::Table::default(),
             probe: None,
         };
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(vu1_jit)]
         sys.bus.vu1.set_jit(true)?;
         Ok(sys)
     }
 
-    /// Enable or disable the EE and VU1 recompilers (a no-op without the
-    /// `jit` feature). The interpreters and the recompilers are
-    /// interchangeable at any instruction boundary.
+    /// Enable or disable every recompiler this build has. The interpreters
+    /// and the recompilers are interchangeable at any instruction boundary.
     pub fn set_jit(&mut self, on: bool) -> Result<(), String> {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-        {
-            if on && self.jit.is_none() {
-                self.jit =
-                    Some(ee::jit::Jit::new().map_err(|e| format!("cannot allocate JIT arena: {e}"))?);
-            } else if !on {
-                self.jit = None;
-            }
-            self.bus.vu1.set_jit(on)?;
-            self.set_iop_jit(on)?;
-            Ok(())
+        #[cfg(ee_jit)]
+        if on && self.jit.is_none() {
+            self.jit =
+                Some(ee::jit::Jit::new().map_err(|e| format!("cannot allocate JIT arena: {e}"))?);
+        } else if !on {
+            self.jit = None;
         }
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
-        {
-            if on { Err("built without the jit feature".into()) } else { Ok(()) }
+        #[cfg(vu1_jit)]
+        self.bus.vu1.set_jit(on)?;
+        #[cfg(iop_jit)]
+        self.set_iop_jit(on)?;
+        if on && cfg!(not(any_jit)) {
+            return Err("built without the jit feature".into());
         }
+        Ok(())
     }
 
     /// Detach the [`Ambient`] assets, leaving inert placeholders behind.
@@ -371,10 +369,16 @@ impl Ps2System {
         // the cheat table as it stands, one-shots included, because a load
         // is not a boot and an entry that has fired stays spent.
         sys.set_ambient(self.take_ambient());
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(ee_jit)]
         {
             sys.jit = self.jit.take();
+        }
+        #[cfg(iop_jit)]
+        {
             sys.iop_jit = self.iop_jit.take();
+        }
+        #[cfg(vu1_jit)]
+        {
             // Micro memory came from the file, so nothing translated
             // against the running machine's copy is still valid, and the
             // generation counters on either side say nothing about it.
@@ -390,7 +394,7 @@ impl Ps2System {
     /// Recompiler counters: (blocks compiled, invalidated, run, interpreter
     /// steps taken by the dispatcher); zeros without a recompiler.
     pub fn jit_stats(&self) -> (u64, u64, u64, u64) {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(ee_jit)]
         if let Some(j) = &self.jit {
             return (j.blocks_compiled, j.blocks_invalidated, j.blocks_run, j.interp_steps);
         }
@@ -400,7 +404,7 @@ impl Ps2System {
     /// VU1 recompiler counters: (blocks compiled, run, cache flushes,
     /// programs handed back to the interpreter); zeros without one.
     pub fn vu1_jit_stats(&self) -> (u64, u64, u64, u64) {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(vu1_jit)]
         if let Some(j) = &self.bus.vu1.jit {
             return (j.blocks_compiled, j.blocks_run, j.flushes, j.bails);
         }
@@ -411,7 +415,7 @@ impl Ps2System {
     /// and the recompiler are interchangeable at any instruction boundary,
     /// which is what the differential test relies on.
     pub fn set_iop_jit(&mut self, on: bool) -> Result<(), String> {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(iop_jit)]
         {
             if on && self.iop_jit.is_none() {
                 self.iop_jit = Some(
@@ -422,7 +426,7 @@ impl Ps2System {
             }
             Ok(())
         }
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(iop_jit))]
         {
             if on { Err("built without the jit feature".into()) } else { Ok(()) }
         }
@@ -431,7 +435,7 @@ impl Ps2System {
     /// IOP recompiler counters: (blocks compiled, invalidated, chains run,
     /// interpreter steps taken by the dispatcher); zeros without one.
     pub fn iop_jit_stats(&self) -> (u64, u64, u64, u64) {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(iop_jit)]
         if let Some(j) = &self.iop_jit {
             return (j.blocks_compiled, j.blocks_invalidated, j.chains_run, j.interp_steps);
         }
@@ -442,7 +446,7 @@ impl Ps2System {
     /// bring-up measurement: the dispatcher costs a round trip, so what
     /// sends it there is what is left to win.
     pub fn iop_jit_exits(&self) -> [(&'static str, u64); 6] {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(iop_jit)]
         if let Some(j) = &self.iop_jit {
             return j.exit_counts();
         }
@@ -451,11 +455,11 @@ impl Ps2System {
 
     /// Whether the EE recompiler is active.
     pub fn jit_enabled(&self) -> bool {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(ee_jit)]
         {
             self.jit.is_some()
         }
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(ee_jit))]
         {
             false
         }
@@ -463,11 +467,11 @@ impl Ps2System {
 
     /// Whether the IOP recompiler is active.
     pub fn iop_jit_enabled(&self) -> bool {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(iop_jit)]
         {
             self.iop_jit.is_some()
         }
-        #[cfg(not(all(feature = "jit", target_arch = "x86_64")))]
+        #[cfg(not(iop_jit))]
         {
             false
         }
@@ -648,7 +652,7 @@ impl Ps2System {
             if self.bus.ee_spinning && self.bus.intc_stat != self.bus.intc_poll_stat {
                 self.bus.ee_spinning = false;
             }
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(ee_jit)]
             if !self.ee.idle && !self.bus.ee_spinning && self.jit.is_some() && self.probe.is_none() {
                 self.bus.now = self.cycles;
                 // Linked blocks run until about this many cycles retired;
@@ -845,7 +849,7 @@ impl Ps2System {
     /// than the budget).
     #[inline]
     fn iop_run(&mut self, budget: u64) -> u64 {
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(iop_jit)]
         if self.iop_jit.is_some() {
             let budget = budget.clamp(1, u32::MAX as u64) as u32;
             let jit = self.iop_jit.as_mut().expect("checked above");

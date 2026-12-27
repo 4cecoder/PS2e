@@ -12,7 +12,7 @@ use tracing::{trace, warn};
 use serde::{Deserialize, Serialize};
 
 /// IOP dynamic recompiler (x86-64 native builds only).
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(iop_jit)]
 pub mod jit;
 
 const EXC_INTERRUPT: u32 = 0;

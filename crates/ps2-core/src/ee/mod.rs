@@ -8,7 +8,7 @@
 pub mod cop0;
 pub mod fpu;
 pub mod issue;
-#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[cfg(ee_jit)]
 pub mod jit;
 
 use crate::bus::Bus;
@@ -198,7 +198,7 @@ impl Cpu {
     /// skipped (likely form), an exception entered, or the idle loop was
     /// recognised — the caller must then let [`Cpu::step`] finish the
     /// pending delay slot before continuing at `pc`.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(ee_jit)]
     pub(super) fn exec_at(&mut self, bus: &mut Bus, addr: u32, instr: u32, in_delay: bool) -> bool {
         self.current_pc = addr;
         self.in_delay = in_delay;

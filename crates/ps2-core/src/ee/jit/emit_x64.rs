@@ -1,4 +1,4 @@
-//! Native translation of individual EE instructions.
+//! Native translation of individual EE instructions for x86-64.
 //!
 //! Register file model: every GPR lives in `Cpu.gpr` (rbx = &Cpu), so an
 //! instruction is a few loads, an ALU op and a store. Fixed roles: r12 =
@@ -10,88 +10,14 @@
 use std::mem::offset_of;
 
 use dynasm::dynasm;
-use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, x64::X64Relocation};
+use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, x64::X64Relocation};
 
-use super::super::fpu::Fpu;
-use super::super::Cpu;
 use super::helpers as h;
+pub use super::shared::{BranchKind, Emitted};
+use super::shared::*;
 use crate::bus::{Bus, RAM_SIZE};
-use crate::vu1::Vu1;
 
 pub type Ops = VecAssembler<X64Relocation>;
-
-/// Bring-up knob: `PS2E_JIT_NATIVE` = comma list of groups to translate
-/// natively (`imm,special,branch,load,store,quad,cmov`); unset = all.
-fn native(group: &str) -> bool {
-    use std::sync::OnceLock;
-    static ALLOW: OnceLock<Option<Vec<String>>> = OnceLock::new();
-    match ALLOW.get_or_init(|| {
-        std::env::var("PS2E_JIT_NATIVE").ok().map(|v| v.split(',').map(str::to_string).collect())
-    }) {
-        None => true,
-        Some(list) => list.iter().any(|g| g == group),
-    }
-}
-
-/// Byte offset of `gpr[i]` (low half) from the Cpu base.
-#[inline]
-fn gpr(i: u32) -> i32 {
-    (offset_of!(Cpu, gpr) + i as usize * 16) as i32
-}
-fn lo(pipe: usize) -> i32 {
-    (offset_of!(Cpu, lo) + pipe * 8) as i32
-}
-fn hi(pipe: usize) -> i32 {
-    (offset_of!(Cpu, hi) + pipe * 8) as i32
-}
-fn fpr(i: u32) -> i32 {
-    (offset_of!(Cpu, fpu) + offset_of!(Fpu, regs) + i as usize * 4) as i32
-}
-pub fn pc_off() -> i32 {
-    offset_of!(Cpu, pc) as i32
-}
-pub fn next_pc_off() -> i32 {
-    offset_of!(Cpu, next_pc) as i32
-}
-pub fn idle_off() -> i32 {
-    offset_of!(Cpu, idle) as i32
-}
-fn sa_off() -> i32 {
-    offset_of!(Cpu, sa) as i32
-}
-fn fpu_cond_off() -> i32 {
-    (offset_of!(Cpu, fpu) + offset_of!(Fpu, condition)) as i32
-}
-fn fpu_acc_off() -> i32 {
-    (offset_of!(Cpu, fpu) + offset_of!(Fpu, acc)) as i32
-}
-/// Byte offset of VU0 `vf[i]` from the Bus base.
-fn vu0_vf(i: u32) -> i32 {
-    (offset_of!(Bus, vu0) + offset_of!(Vu1, vf) + i as usize * 16) as i32
-}
-
-/// What a decoded instruction turned into.
-pub enum Emitted {
-    /// Plain instruction, control falls through.
-    Plain,
-    /// The instruction was not translated (caller emits the interpreter call).
-    Interp,
-    /// A branch/jump: the condition (r13) / target (r14) and any link
-    /// register are set; the caller emits the delay slot and then
-    /// [`emit_branch_end`].
-    Branch(BranchKind),
-}
-
-#[derive(Clone, Copy)]
-pub enum BranchKind {
-    /// Unconditional to a constant target.
-    Jump(u32),
-    /// Unconditional to the address in r14.
-    JumpReg,
-    /// Conditional (r13 != 0 -> taken) to a constant target; `likely`
-    /// skips the delay slot when not taken.
-    Cond { target: u32, likely: bool },
-}
 
 /// Store the sign-extended 32-bit value in eax to gpr[rd] (rd != 0).
 fn store32(ops: &mut Ops, rd: u32) {
@@ -901,7 +827,7 @@ fn emit_addr(ops: &mut Ops, rs: u32, simm: i32) {
 /// With eax = virtual address: if it is plain RAM (kuseg below 32 MiB,
 /// or kseg0/kseg1 mapping there), leave rdx = host address of the byte
 /// and fall through; otherwise jump to `slow`. Clobbers ecx, rdx.
-fn emit_ram_fast_path(ops: &mut Ops, slow: dynasmrt::DynamicLabel) {
+fn emit_ram_fast_path(ops: &mut Ops, slow: DynamicLabel) {
     let ok = ops.new_dynamic_label();
     dynasm!(ops
         ; .arch x64
@@ -1293,18 +1219,12 @@ pub fn emit_branch_end(ops: &mut Ops, kind: BranchKind, fallthrough: u32, count:
     }
 }
 
-/// Offset of the running chain's remaining-cycle budget, which the block
-/// entry test re-reads so a mid-chain reschedule can shorten it.
-pub fn chain_budget_off() -> i32 {
-    offset_of!(Bus, chain_budget) as i32
-}
-
 /// Refresh [`Bus::now`] from the chain start plus the cycles retired so
 /// far. Emitted at every block entry, so a bus access deep inside a linked
 /// chain reads a time within one block of the truth instead of the time
 /// the whole chain began at. Timer reads and `base_cycle` latches take
 /// that time at face value, which is what bounds how long a chain may run.
-pub fn emit_now_refresh(ops: &mut Ops) {
+fn emit_now_refresh(ops: &mut Ops) {
     dynasm!(ops
         ; .arch x64
         ; mov rax, QWORD [r12 + (offset_of!(Bus, chain_start) as i32)]
@@ -1324,4 +1244,122 @@ pub fn emit_likely_skip(ops: &mut Ops, fallthrough: u32, count: u32, exits: &mut
     );
     exits.to(ops, fallthrough, count);
     dynasm!(ops ; .arch x64 ; =>taken);
+}
+
+// --- block frame --------------------------------------------------------
+
+#[cfg(windows)]
+macro_rules! call_args {
+    ($ops:ident, $a2:expr, $a3:expr) => {
+        dynasm!($ops
+            ; .arch x64
+            ; mov rcx, rbx
+            ; mov rdx, r12
+            ; mov r8d, $a2 as i32
+            ; mov r9d, $a3 as i32
+        )
+    };
+}
+#[cfg(not(windows))]
+macro_rules! call_args {
+    ($ops:ident, $a2:expr, $a3:expr) => {
+        dynasm!($ops
+            ; .arch x64
+            ; mov rdi, rbx
+            ; mov rsi, r12
+            ; mov edx, $a2 as i32
+            ; mov ecx, $a3 as i32
+        )
+    };
+}
+
+/// Call `f(cpu, bus, a2, a3)`.
+fn call4(ops: &mut Ops, f: usize, a2: u32, a3: u32) {
+    call_args!(ops, a2, a3);
+    dynasm!(ops
+        ; .arch x64
+        ; mov rax, QWORD f as i64
+        ; call rax
+    );
+}
+
+/// Save callee-saved registers, keep the stack 16-aligned with 32 bytes of
+/// shadow space (Windows needs it, SysV does not mind); rbx = cpu, r12 =
+/// bus, r15 = cycles retired so far. The cycle budget goes to
+/// `Bus::chain_budget`, where a mid-chain reschedule can shorten it.
+pub fn prologue(ops: &mut Ops, _cells: &[u64]) {
+    dynasm!(ops
+        ; .arch x64
+        ; push rbx
+        ; push rbp
+        ; push r12
+        ; push r13
+        ; push r14
+        ; push r15
+        ; sub rsp, 40
+    );
+    #[cfg(windows)]
+    dynasm!(ops
+        ; .arch x64
+        ; mov rbx, rcx
+        ; mov r12, rdx
+        ; mov DWORD [r12 + chain_budget_off()], r8d
+    );
+    #[cfg(not(windows))]
+    dynasm!(ops
+        ; .arch x64
+        ; mov rbx, rdi
+        ; mov r12, rsi
+        ; mov DWORD [r12 + chain_budget_off()], edx
+    );
+    dynasm!(ops ; .arch x64 ; xor r15d, r15d);
+}
+
+pub fn epilogue(ops: &mut Ops) {
+    dynasm!(ops
+        ; .arch x64
+        ; ->epilogue:
+        ; add rsp, 40
+        ; pop r15
+        ; pop r14
+        ; pop r13
+        ; pop r12
+        ; pop rbp
+        ; pop rbx
+        ; ret
+    );
+}
+
+/// Start of a block's body: leave when the cycle budget is used.
+pub fn entry(ops: &mut Ops, budget_exit: DynamicLabel) {
+    dynasm!(ops
+        ; .arch x64
+        ; cmp r15d, DWORD [r12 + chain_budget_off()]
+        ; jae =>budget_exit
+    );
+    emit_now_refresh(ops);
+}
+
+/// Where [`entry`] leaves to: `pc` has not run yet.
+pub fn budget_exit(ops: &mut Ops, label: DynamicLabel, pc: u32) {
+    dynasm!(ops
+        ; .arch x64
+        ; =>label
+        ; mov DWORD [rbx + pc_off()], pc as i32
+        ; mov DWORD [rbx + next_pc_off()], pc.wrapping_add(4) as i32
+        ; mov eax, r15d
+        ; jmp ->epilogue
+    );
+}
+
+/// Call the interpreter entry `f` for one instruction and go to `diverted`
+/// when it reports that control went elsewhere.
+pub fn call_interp(ops: &mut Ops, f: usize, addr: u32, instr: u32, diverted: DynamicLabel) {
+    call4(ops, f, addr, instr);
+    dynasm!(ops ; .arch x64 ; test eax, eax ; jnz =>diverted);
+}
+
+/// Bind `label` here.
+pub fn bind(ops: &mut Ops, label: DynamicLabel) {
+    dynasm!(ops ; .arch x64 ; =>label);
 }

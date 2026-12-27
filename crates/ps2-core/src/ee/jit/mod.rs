@@ -1,4 +1,5 @@
-//! EE dynamic recompiler (x86-64).
+//! EE dynamic recompiler. The block cache is here; `emit_x64.rs` and
+//! `emit_a64.rs` each write the machine code for one host.
 //!
 //! Straight-line runs of instructions ("blocks") are translated once and
 //! cached by virtual PC. A block is an `extern "C"` function taking the
@@ -12,18 +13,20 @@
 //! anything that diverts control (branches, exceptions, idle detection)
 //! ends the block and hands the delay slot to the interpreter.
 //!
-//! Register state lives in the [`Cpu`] struct throughout (rbx points at it,
-//! r12 at the [`Bus`]); native code reads and writes the fields directly.
+//! Register state lives in the [`Cpu`] struct throughout (one host register points at it,
+//! another at the [`Bus`]); native code reads and writes the fields directly.
 //! Self-modifying code is caught by the bus: it flags RAM pages that hold
 //! translated code on write and the dispatcher drops their blocks.
 
+#[cfg_attr(target_arch = "x86_64", path = "emit_x64.rs")]
+#[cfg_attr(target_arch = "aarch64", path = "emit_a64.rs")]
 mod emit;
 mod helpers;
+mod shared;
 
 use std::collections::HashMap;
 
-use dynasm::dynasm;
-use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, x64::X64Relocation};
+use dynasmrt::DynasmApi;
 
 use super::Cpu;
 use crate::bus::{Bus, RAM_SIZE};
@@ -216,17 +219,12 @@ impl Jit {
             self.flush(bus);
         }
         let base = self.arena.next_addr();
-        let mut ops = VecAssembler::<X64Relocation>::new(base);
-        emit_prologue(&mut ops);
+        let mut ops = emit::Ops::new(base);
+        emit::prologue(&mut ops, &self.cells);
         // Body: linked jumps land here; leave when the cycle budget is used.
         let body_off = ops.offset().0;
         let budget_exit = ops.new_dynamic_label();
-        dynasm!(ops
-            ; .arch x64
-            ; cmp r15d, DWORD [r12 + emit::chain_budget_off()]
-            ; jae =>budget_exit
-        );
-        emit::emit_now_refresh(&mut ops);
+        emit::entry(&mut ops, budget_exit);
         let mut exits = emit::Exits { jit: self, links: Vec::new() };
 
         // (label, cycles retired) for interpreter calls that diverted.
@@ -296,18 +294,11 @@ impl Jit {
             }
         }
         for (label, retired) in &interp_exits {
-            dynasm!(ops ; .arch x64 ; =>*label);
+            emit::bind(&mut ops, *label);
             exits.to_stored(&mut ops, *retired);
         }
-        dynasm!(ops
-            ; .arch x64
-            ; =>budget_exit
-            ; mov DWORD [rbx + emit::pc_off()], pc as i32
-            ; mov DWORD [rbx + emit::next_pc_off()], pc.wrapping_add(4) as i32
-            ; mov eax, r15d
-            ; jmp ->epilogue
-        );
-        emit_epilogue(&mut ops);
+        emit::budget_exit(&mut ops, budget_exit, pc);
+        emit::epilogue(&mut ops);
         let links = exits.links;
 
         let code = ops.finalize().expect("dynasm assembly failed");
@@ -376,12 +367,7 @@ fn emit_interp(
 ) {
     let exit = ops.new_dynamic_label();
     let f = if delay { interp_delay_one } else { interp_one };
-    emit_call4(ops, f as *const () as usize, addr, instr);
-    dynasm!(ops
-        ; .arch x64
-        ; test eax, eax
-        ; jnz =>exit
-    );
+    emit::call_interp(ops, f as *const () as usize, addr, instr, exit);
     exits.push((exit, retired));
 }
 
@@ -461,88 +447,4 @@ fn interp(cpu: *mut Cpu, bus: *mut Bus, addr: u32, instr: u32, in_delay: bool) -
             std::process::abort();
         }
     }
-}
-
-// --- x86-64 emission ------------------------------------------------------
-
-#[cfg(windows)]
-macro_rules! call_args {
-    ($ops:ident, $a2:expr, $a3:expr) => {
-        dynasm!($ops
-            ; .arch x64
-            ; mov rcx, rbx
-            ; mov rdx, r12
-            ; mov r8d, $a2 as i32
-            ; mov r9d, $a3 as i32
-        )
-    };
-}
-#[cfg(not(windows))]
-macro_rules! call_args {
-    ($ops:ident, $a2:expr, $a3:expr) => {
-        dynasm!($ops
-            ; .arch x64
-            ; mov rdi, rbx
-            ; mov rsi, r12
-            ; mov edx, $a2 as i32
-            ; mov ecx, $a3 as i32
-        )
-    };
-}
-
-/// Call `f(cpu, bus, a2, a3)`.
-fn emit_call4(ops: &mut VecAssembler<X64Relocation>, f: usize, a2: u32, a3: u32) {
-    call_args!(ops, a2, a3);
-    dynasm!(ops
-        ; .arch x64
-        ; mov rax, QWORD f as i64
-        ; call rax
-    );
-}
-
-/// Save callee-saved registers, keep the stack 16-aligned with 32 bytes of
-/// shadow space (Windows needs it, SysV does not mind); rbx = cpu, r12 =
-/// bus, r15 = cycles retired so far. The cycle budget goes to
-/// `Bus::chain_budget`, where a mid-chain reschedule can shorten it.
-fn emit_prologue(ops: &mut VecAssembler<X64Relocation>) {
-    dynasm!(ops
-        ; .arch x64
-        ; push rbx
-        ; push rbp
-        ; push r12
-        ; push r13
-        ; push r14
-        ; push r15
-        ; sub rsp, 40
-    );
-    #[cfg(windows)]
-    dynasm!(ops
-        ; .arch x64
-        ; mov rbx, rcx
-        ; mov r12, rdx
-        ; mov DWORD [r12 + emit::chain_budget_off()], r8d
-    );
-    #[cfg(not(windows))]
-    dynasm!(ops
-        ; .arch x64
-        ; mov rbx, rdi
-        ; mov r12, rsi
-        ; mov DWORD [r12 + emit::chain_budget_off()], edx
-    );
-    dynasm!(ops ; .arch x64 ; xor r15d, r15d);
-}
-
-fn emit_epilogue(ops: &mut VecAssembler<X64Relocation>) {
-    dynasm!(ops
-        ; .arch x64
-        ; ->epilogue:
-        ; add rsp, 40
-        ; pop r15
-        ; pop r14
-        ; pop r13
-        ; pop r12
-        ; pop rbp
-        ; pop rbx
-        ; ret
-    );
 }

@@ -103,7 +103,7 @@ pub struct Vu1 {
     pub(crate) data_ptr: usize,
     /// VU1's recompiler; `None` runs the interpreter. Translated code is
     /// not state, so a load starts from an empty cache.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(vu1_jit)]
     #[serde(skip)]
     pub(crate) jit: Option<Box<crate::vu1_jit::Vu1Jit>>,
 }
@@ -149,7 +149,7 @@ impl Vu1 {
             vi_hazard_reg: 0,
             vi_hazard_val: 0,
             data_ptr: 0,
-            #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+            #[cfg(vu1_jit)]
             jit: None,
         }
     }
@@ -185,7 +185,7 @@ impl Vu1 {
 
     /// Turn the recompiler on or off. VU0 keeps the interpreter: it runs
     /// far less code, and COP2 macro mode never enters a microprogram.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(vu1_jit)]
     pub(crate) fn set_jit(&mut self, on: bool) -> Result<(), String> {
         if on && self.jit.is_none() {
             let jit = crate::vu1_jit::Vu1Jit::new()
@@ -199,7 +199,7 @@ impl Vu1 {
 
     /// Drop everything the recompiler translated. Micro memory has been
     /// replaced wholesale from outside the normal write paths.
-    #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+    #[cfg(vu1_jit)]
     pub(crate) fn flush_jit(&mut self) {
         let generation = self.micro_gen;
         if let Some(j) = &mut self.jit {
@@ -430,7 +430,7 @@ impl Vu1 {
         self.vi[0] = 0;
         self.vi_written_reg = 0;
         self.vi_hazard_reg = 0;
-        #[cfg(all(feature = "jit", target_arch = "x86_64"))]
+        #[cfg(vu1_jit)]
         if self.jit.is_some() {
             crate::vu1_jit::run(self, gs, gif, start);
             return;
