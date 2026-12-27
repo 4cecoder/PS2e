@@ -103,6 +103,18 @@ Tests shall use small programs written for the test.
 
 **Why:** that material belongs to its owners, and tests must run for everyone.
 
+## Set up the hooks
+
+```
+brew install lefthook   # or see https://lefthook.dev
+lefthook install
+```
+
+| When | What it checks | Time |
+|---|---|---|
+| Commit | No game data, no conflict markers, no broken doc links | About a second |
+| Push | Tests of the crates you changed | Minutes, or nothing for docs |
+
 ## What the pipeline runs
 
 The files you change decide how much is tested.

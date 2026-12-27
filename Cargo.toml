@@ -29,3 +29,14 @@ opt-level = "s"
 inherits = "release"
 lto = "thin"
 codegen-units = 4
+
+# Tests in the pipeline and the push hook: fast to build, and fast enough to
+# run the tests that measure time.
+[profile.ci]
+inherits = "dev"
+opt-level = 2
+debug = false
+incremental = false
+
+[profile.ci.package."*"]
+opt-level = 2

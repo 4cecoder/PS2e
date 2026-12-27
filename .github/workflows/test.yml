@@ -24,7 +24,9 @@ env:
 
 jobs:
   scope:
-    name: choose tests
+    name: choose tests, check docs
+    # A pull request from this repository was already tested by its push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.pick.outputs.code }}
@@ -33,6 +35,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - run: python3 tools/check_docs.py
       - run: tools/ci_scope.sh --self-test
       - id: pick
         env:
@@ -54,25 +57,20 @@ jobs:
               fi ;;
           esac | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
 
-  docs:
-    name: docs links
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: python3 tools/check_docs.py
-
   quick:
     name: quick (Linux x86-64)
     needs: scope
     if: needs.scope.outputs.code == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
-      - run: rustup update stable && rustup default stable
-      # Optimized, because one test measures time and the rest finish sooner.
-      - run: cargo test --profile release-fast --workspace --locked --no-fail-fast
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Branches read main's cache, so they do not push it out of the quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --profile ci --workspace --locked --no-fail-fast
 
   deep:
     name: deep (${{ matrix.name }})
@@ -84,10 +82,10 @@ jobs:
         include:
           - name: macOS ARM, interpreter
             os: macos-latest
-            args: --workspace
+            args: -p ps2-core -p ps2-debug --features ps2-core/threads
           - name: Windows x86-64, recompiler
             os: windows-latest
-            args: --workspace
+            args: -p ps2-core -p ps2-debug --features ps2-core/jit,ps2-core/threads
           # The interpreter is the reference, so it is tested without the rest.
           - name: Linux, core with no optional features
             os: ubuntu-latest
@@ -96,16 +94,19 @@ jobs:
             os: ubuntu-latest
             args: -p ps2-core --features jit
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup update stable && rustup default stable
-      - run: cargo test --profile release-fast ${{ matrix.args }} --locked --no-fail-fast
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Branches read main's cache, so they do not push it out of the quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --profile ci ${{ matrix.args }} --locked --no-fail-fast
 
   result:
     name: test result
-    needs: [scope, docs, quick, deep]
-    if: always()
+    needs: [scope, quick, deep]
+    if: always() && needs.scope.result != 'skipped'
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any job failed or was cancelled
