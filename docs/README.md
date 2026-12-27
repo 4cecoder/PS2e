@@ -27,6 +27,7 @@ Each page does one job. Start with the row that matches your task.
 |---|---|
 | [Engineering rules](RULES.md) | What must every change do before it is accepted? |
 | [Architecture](ARCHITECTURE.md) | How is the code organized, and why? |
+| [Fork notes](FORK_NOTES.md) | What does this fork add to yuias/PS2e, and is it proven? |
 | [Hardware notes](hw-notes.md) | How does the real hardware behave, and how do we know? |
 
 ## Words used in these pages

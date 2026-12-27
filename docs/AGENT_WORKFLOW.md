@@ -56,6 +56,10 @@ ps2ctl diff captures/ps2_scene.png captures/native_scene.png captures/diff_heatm
 ```
 The optional 3rd argument writes a 4x amplified RGB error heatmap PNG so visual mismatches are immediately obvious.
 
+### 6. Check a Port Function by Function
+Record what a function does in the game, run the same inputs through the port,
+and ask for the first difference. See the [parity workflow](PARITY_WORKFLOW.md).
+
 ## Debugging without GDB
 
 Breakpoints, write watchpoints and stepping run on the same machinery as the

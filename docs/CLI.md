@@ -49,6 +49,36 @@ ps2ctl state                  # pcs, cycle, frame, vblanks, region, held, tray
 ps2ctl quit
 ```
 
+## Find a bug
+
+```
+ps2ctl break add ee 00181078        # stop when the EE reaches this address
+ps2ctl watch add ee 00200000 4      # stop when these 4 bytes change
+ps2ctl continue max 60v             # run until a stop, or 60 vblanks
+ps2ctl step ee 10                   # run 10 instructions
+ps2ctl finish                       # run until this function returns
+ps2ctl disasm pc 12                 # show the code here
+ps2ctl sym load game.map            # use names instead of addresses
+ps2ctl bt                           # who called this (a guess)
+```
+
+## Compare a port with the game
+
+```
+ps2ctl capture fn 001a2b3c count 200 out game.jsonl max 600v
+ps2ctl compare game.jsonl port.jsonl     # first call that differs
+ps2ctl cov start                         # record which code runs
+ps2ctl cov stop
+ps2ctl cov save menu.cov
+ps2ctl cov diff idle.cov menu.cov        # code that only ran in the menu
+ps2ctl trace calls start out calls.jsonl # record who calls what
+ps2ctl memsnap save @0                   # then: memsnap diff @0 live
+ps2ctl dump elf-overlay 00100000:4096 code.elf  # open in Ghidra
+```
+
+The steps are in the [parity workflow](PARITY_WORKFLOW.md). These tools use the
+interpreter while they are on, so the machine runs slower.
+
 `ps2ctl help` lists the full command set.
 
 A typical loop: `press`/`run` → `frame`/`peek`/`tty` → decide → repeat, with
@@ -71,4 +101,5 @@ a sequence worked out here reproduces as a batch run.
 ## See also
 
 - [Agent workflow](AGENT_WORKFLOW.md): the same commands as a step-by-step loop
+- [Parity workflow](PARITY_WORKFLOW.md): find where a port first differs
 - [Headless mode](HEADLESS.md): fixed-length runs

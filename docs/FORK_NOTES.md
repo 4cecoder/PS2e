@@ -1,0 +1,100 @@
+# Fork notes
+
+[Docs index](README.md)
+
+| | |
+|---|---|
+| **This page covers** | What this fork adds to [yuias/PS2e](https://github.com/yuias/PS2e), and why |
+| **Read it when** | You maintain PS2e, or want to know if a change is proven |
+
+PS2e is yuias's work. This fork follows its `main` and adds tools for people
+who port or decompile PS2 games. Take anything here that is useful.
+
+**Evidence** says how we know a hardware claim is true:
+
+- **Documented**: a public reference says so.
+- **Observed**: we saw a real game or the BIOS do it.
+- **Inferred**: it follows from other code or facts. Treat it as unproven.
+
+## Summary
+
+| Change | Touches the core? | Evidence | Status |
+|---|---|---|---|
+| [Debugger commands](#1-debugger-commands) | No | Tests | Kept |
+| [Recomp tools](#2-recomp-tools) | A small hook, off by default | Tests | Kept |
+| [Timer overflow interrupt](#3-timer-overflow-interrupt) | Yes | Documented | Kept |
+| [24-bit SIF1 tag size](#4-24-bit-sif1-tag-size) | Yes | Documented | Kept |
+| [VIF row-offset modes](#5-vif-row-offset-modes-stmod) | Yes | Inferred | Kept, needs a hardware check |
+| Timer interrupt on every match | Yes | Contradicted | **Dropped** |
+| EE access to `0x1D000000` | Yes | One write seen | **Not included** |
+| Tests, hooks and docs | No | | Kept |
+
+## Changes
+
+### 1. Debugger commands
+
+- **What:** `ps2ctl` gains `break`, `watch`, `continue`, `step`, `finish`,
+  `until pc`, `disasm`, `sym` and `bt`.
+- **Why:** a script can find what wrote a value without attaching gdb.
+- **How:** the gdb server's breakpoint code moved to
+  `crates/ps2-debug/src/breaks.rs`. The gdb server and `ps2ctl` both use it.
+- **Test:** `cargo test -p ps2-debug && cargo test -p ps2-app dbg`
+- **Limits:** no read watchpoints. The EE runs one instruction at a time while
+  a breakpoint is set, so timing differs from a free run. `bt` is a guess.
+
+### 2. Recomp tools
+
+- **What:** `capture fn`, `compare`, `cov`, `trace calls`, `memsnap`, `dump`.
+- **Why:** they show the first call where a port differs from the game.
+- **How:** `crates/ps2-core/src/probe.rs` watches the EE and never writes to
+  the machine. When off, it costs one pointer test per step.
+- **Test:** `cargo test -p ps2-core --test probe && cargo test -p ps2-app`
+- **Limits:** the interpreter runs while a tool is on, which is slower.
+- **Guide:** [Parity workflow](PARITY_WORKFLOW.md)
+
+### 3. Timer overflow interrupt
+
+- **What:** a timer overflow raises an interrupt when its flag goes from 0
+  to 1. Compare already worked this way.
+- **Evidence:** documented in ps2tek.
+- **Inferred part:** the overflow flag is set even when its interrupt is off.
+  PCSX2 does not do this, and no reference settles it.
+- **Test:** `cargo test -p ps2-core timers`
+
+### 4. 24-bit SIF1 tag size
+
+- **What:** the size in an IOP SIF1 tag uses 24 bits. The top byte is ignored.
+- **Evidence:** documented in ps2tek. No game was seen to need it.
+- **Test:** `cargo test -p ps2-core iop_sif1_tag_size_is_24_bits`
+
+### 5. VIF row-offset modes (STMOD)
+
+- **What:** `UNPACK` can add the row registers to the data.
+- **Evidence:** ps2tek names the mode but not the arithmetic. The arithmetic
+  is inferred from reading PCSX2. No code was copied.
+- **Not known:** what hardware does on fill writes. We add nothing there.
+- **Test:** `cargo test -p ps2-core stmod`
+
+## Answers to the review of pull request 1
+
+Thank you for the review. It was right on every point below.
+
+| Review point | Answer |
+|---|---|
+| `STATE_VERSION` was not raised | Correct. We use your version 13. |
+| VIF0 could stall forever | Correct. We use your fix (329a0cc). |
+| Timer interrupts on every match | Correct. ps2tek documents the 0-to-1 rule, so ours was dropped. Nightfire runs without it. We could not reproduce the stall it was meant to fix. |
+| EE access to `0x1D000000` needs a source | Correct. We only saw the BIOS write `0x20` to `0x1D000040`, so it is not included. |
+| The status bar would freeze on a still picture | Correct. We use your version (092c76f). |
+| The channel test needed updating | Correct. We use your update (c076f8d). |
+| `SLICE` should stay at 1 ms | Correct. It is 1 ms. |
+
+You later added the ARM drawing code from that pull request (fc32370). Thank
+you. The fork now tests it on Linux ARM for every core change.
+
+## Keeping up with upstream
+
+1. Merge `yuias/PS2e` `main` with a merge commit. Do not squash it, or the
+   next merge conflicts again.
+2. Run the full tests.
+3. Update this page if upstream now has one of these changes.
