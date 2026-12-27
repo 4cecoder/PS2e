@@ -93,7 +93,7 @@ fn parse_buttons(s: &str) -> Result<u16, String> {
 
 /// How far a `run`-style command advances.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RunLength {
+pub(crate) enum RunLength {
     Cycles(u64),
     /// Whole vblanks; the machine stops right after the edge.
     Vblanks(u64),
@@ -101,7 +101,7 @@ enum RunLength {
 
 /// `10` (frames), `2s` (seconds), `50000c` (EE cycles) or `3v` (vblanks,
 /// an integer >= 1).
-fn parse_duration(s: &str, cycles_per_frame: u64) -> Result<RunLength, String> {
+pub(crate) fn parse_duration(s: &str, cycles_per_frame: u64) -> Result<RunLength, String> {
     if let Some(num) = s.strip_suffix('v') {
         return match num.parse::<u64>() {
             Ok(n) if n >= 1 => Ok(RunLength::Vblanks(n)),
@@ -132,7 +132,7 @@ fn parse_segment(s: &str, cpf: u64) -> Result<(u16, RunLength), String> {
     Ok((mask, len))
 }
 
-fn parse_addr(s: &str) -> Result<u32, String> {
+pub(crate) fn parse_addr(s: &str) -> Result<u32, String> {
     u32::from_str_radix(s.trim_start_matches("0x"), 16).map_err(|_| format!("bad address '{s}'"))
 }
 
@@ -146,7 +146,7 @@ fn parse_slot(s: &str) -> Option<usize> {
 /// Which core's bus view a `peek`/`poke` uses. The EE is the default
 /// because it is what the bring-up workflow looks at.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Core {
+pub(crate) enum Core {
     Ee,
     Iop,
 }
@@ -262,7 +262,7 @@ fn ram_window(sys: &mut Ps2System, core: Core, addr: u32) -> Option<(&[u8], usiz
 /// unreadable byte fails the whole read (base64 has no room for a per-byte
 /// marker). The readability rule is therefore exactly `peek`'s: whatever
 /// `peek` shows as `--` makes this fail too.
-fn read_range(sys: &mut Ps2System, core: Core, addr: u32, len: u32) -> Result<Vec<u8>, String> {
+pub(crate) fn read_range(sys: &mut Ps2System, core: Core, addr: u32, len: u32) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(len as usize);
     let mut a = addr;
     let mut remaining = len;
@@ -491,10 +491,10 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn ok(payload: impl Into<String>) -> Self {
+    pub(crate) fn ok(payload: impl Into<String>) -> Self {
         Reply { ok: true, payload: payload.into(), quit: false }
     }
-    fn err(msg: impl Into<String>) -> Self {
+    pub(crate) fn err(msg: impl Into<String>) -> Self {
         Reply { ok: false, payload: msg.into(), quit: false }
     }
 }
@@ -532,6 +532,8 @@ pub struct Controller {
     region: Region,
     /// Breakpoints, watchpoints and the stop that ended the last command.
     dbg: dbg::DbgState,
+    /// Capture, coverage, call-trace and snapshot state (see `recomp.rs`).
+    pub(crate) recomp: crate::recomp::Session,
 }
 
 impl Default for Controller {
@@ -547,6 +549,7 @@ impl Default for Controller {
             slots: vec![None; STATE_SLOTS],
             region: Region::Ntsc,
             dbg: dbg::DbgState::default(),
+            recomp: Default::default(),
         }
     }
 }
@@ -574,15 +577,30 @@ impl Controller {
     /// Advance by a plain cycle count, keeping the held buttons applied and
     /// draining the per-slice outputs the batch loop also drains.
     fn advance_cycles(&mut self, sys: &mut Ps2System, cycles: u64) {
+        self.advance_cycles_until(sys, cycles, &mut |_| false);
+    }
+
+    /// [`Controller::advance_cycles`] that also asks `stop` after each
+    /// slice; true ends the advance there. Returns whether it stopped.
+    fn advance_cycles_until(
+        &mut self,
+        sys: &mut Ps2System,
+        cycles: u64,
+        stop: &mut dyn FnMut(&mut Ps2System) -> bool,
+    ) -> bool {
         if self.dbg.engaged() {
-            return self.dbg_advance(sys, cycles);
+            return self.dbg_advance(sys, cycles, stop);
         }
         let target = sys.cycles.saturating_add(cycles);
         while sys.cycles < target {
             sys.bus.sio2.buttons = self.held;
             sys.run((target - sys.cycles).min(SLICE));
             self.collect(sys);
+            if stop(sys) {
+                return true;
+            }
         }
+        false
     }
 
     /// Advance by `len` with the held buttons applied; returns cycles
@@ -590,21 +608,39 @@ impl Controller {
     /// vblank at a time, because the region (and so the frame length) can
     /// change mid-run.
     fn advance(&mut self, sys: &mut Ps2System, len: RunLength) -> u64 {
+        self.advance_until(sys, len, &mut |_| false).0
+    }
+
+    /// [`Controller::advance`] with an early-out checked after each slice.
+    /// Returns (cycles elapsed, whether it ended early, by `stop` or by a
+    /// breakpoint or watchpoint).
+    pub(crate) fn advance_until(
+        &mut self,
+        sys: &mut Ps2System,
+        len: RunLength,
+        stop: &mut dyn FnMut(&mut Ps2System) -> bool,
+    ) -> (u64, bool) {
         let start = sys.cycles;
+        let mut stopped = false;
         match len {
-            RunLength::Cycles(cycles) => self.advance_cycles(sys, cycles),
+            RunLength::Cycles(cycles) => stopped = self.advance_cycles_until(sys, cycles, stop),
             RunLength::Vblanks(n) => {
                 for _ in 0..n {
                     let d = sys.cycles_to_next_vblank();
-                    self.advance_cycles(sys, d);
-                    if self.dbg.stopped() {
+                    let edge = sys.cycles + d;
+                    stopped = self.advance_cycles_until(sys, d, stop);
+                    // Stopped part way: that vblank was not reached.
+                    if sys.cycles < edge {
                         break;
                     }
                     self.vblanks += 1;
+                    if stopped {
+                        break;
+                    }
                 }
             }
         }
-        sys.cycles - start
+        (sys.cycles - start, stopped)
     }
 
     /// Run one scan pass, the same rule the GUI scanner uses
@@ -641,6 +677,7 @@ impl Controller {
     /// discarded rather than accumulated: nothing here writes a WAV, and an
     /// undrained queue grows for the length of the session.
     fn collect(&mut self, sys: &mut Ps2System) {
+        self.recomp.service(sys);
         let mut text = sys.take_tty();
         text.push_str(&sys.take_iop_tty());
         if !text.is_empty() {
@@ -671,7 +708,7 @@ impl Controller {
         let args: Vec<&str> = words.collect();
         // The debugger and the control port must not both drive execution
         // (loadstate mutates it just as much as running does).
-        if debugger_owns && matches!(cmd, "run" | "press" | "loadstate" | "seq" | "until" | "reset") {
+        if debugger_owns && matches!(cmd, "run" | "press" | "loadstate" | "seq" | "until" | "reset" | "capture") {
             return Reply::err("debugger attached; execution is owned by the debugger");
         }
         let cpf = sys.region().cycles_per_frame();
@@ -1243,6 +1280,7 @@ impl Controller {
                 }
                 Err(e) => Reply::err(format!("reset failed: {e}")),
             },
+            ("capture" | "cov" | "trace" | "memsnap" | "dump", _) => self.recomp_cmd(sys, cmd, &args),
             ("quit", _) => Reply { ok: true, payload: "bye".into(), quit: true },
             _ => Reply::err(format!("unknown command '{line}' (try 'help')")),
         }
@@ -1327,6 +1365,22 @@ savestate <path>|@<n>  snapshot the machine (zstd, as --save-state writes);
 loadstate <path>|@<n>  restore a snapshot; @<n> restores an in-memory slot
 reset                  power-cycle: disc, card and cheats stay,
                        held buttons and scan cleared
+capture fn <addr> [count <n>] [mem <addr|reg+off>:<len>]... out <file.jsonl> max <n>[s|c|v] [json]
+                       function oracle: args/regs/memory on entry and results at
+                       the matching return, one JSONL record per call (the
+                       interpreter runs while it is armed); docs/PARITY_WORKFLOW.md
+cov start|stop|save <file> [json]|diff <a> <b> [max <n>] [json]
+                       executed blocks/functions with first-hit cycle and hits
+trace calls start out <file> [range <lo>-<hi>] [from <lo>-<hi>] [cap <n>] | stop [json]
+                       jal/jalr/return trace to JSONL, with filters and a hard cap
+memsnap save @<n> | diff @<a> @<b>|live [<addr>:<len>] [max <n>] [json]
+                       EE RAM snapshots; changed ranges with old/new bytes
+dump ram|elf-overlay <addr>:<len>|<lo>-<hi> <file> [json]
+                       raw EE memory to a file (elf-overlay wraps it in an ELF
+                       that loads at that address); prints base, size, sha256
+compare <expected> <actual> [--tol f=abs[/rel]] [--ignore f|memN:lo-hi] [--mask f=0xbits] [json]
+                       offline (ps2ctl only, no emulator): first divergence between
+                       two oracle files; exit 0 match, 1 diverged, 2 bad input
 quit                   shut the emulator down
 ";
 

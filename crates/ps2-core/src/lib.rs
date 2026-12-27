@@ -14,6 +14,7 @@ pub mod ipu;
 /// Executable memory for the recompilers (x86-64 native builds only).
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub(crate) mod jit_arena;
+pub mod probe;
 pub mod prof;
 pub mod sif;
 pub mod spu2;
@@ -171,6 +172,11 @@ pub struct Ps2System {
     /// none of it.
     #[serde(skip)]
     cheats: cheats::Table,
+    /// Instrumentation for recompilation work (see [`probe`]). `None`
+    /// whenever nothing is armed, so an idle machine pays one pointer test
+    /// per EE step and the recompiler stays in use.
+    #[serde(skip)]
+    probe: Option<Box<probe::Probe>>,
 }
 
 impl Ps2System {
@@ -229,6 +235,7 @@ impl Ps2System {
                 iop::jit::Jit::new().map_err(|e| format!("cannot allocate JIT arena: {e}"))?,
             ),
             cheats: cheats::Table::default(),
+            probe: None,
         };
         #[cfg(all(feature = "jit", target_arch = "x86_64"))]
         sys.bus.vu1.set_jit(true)?;
@@ -316,6 +323,7 @@ impl Ps2System {
         // This one *is* a boot, so the one-shot cheats fire again.
         ambient.cheats.rearm();
         fresh.set_ambient(ambient);
+        fresh.probe = self.probe.take();
         *self = fresh;
         Ok(())
     }
@@ -373,6 +381,7 @@ impl Ps2System {
             sys.bus.vu1.jit = self.bus.vu1.jit.take();
             sys.bus.vu1.flush_jit();
         }
+        sys.probe = self.probe.take();
         sys.bus.after_load();
         *self = sys;
         Ok(())
@@ -488,9 +497,52 @@ impl Ps2System {
         // the IOP, timers and vblank can raise one, so the check runs after
         // those rather than every cycle.
         if !self.ee.idle {
-            self.ee.step(&mut self.bus);
+            self.ee_step();
         }
         self.machine_cycle();
+    }
+
+    /// One EE step, through the armed probes when there are any.
+    #[inline(always)]
+    fn ee_step(&mut self) {
+        match self.probe.as_deref_mut() {
+            None => self.ee.step(&mut self.bus),
+            Some(p) => p.step(&mut self.ee, &mut self.bus, self.cycles),
+        }
+    }
+
+    /// A probe has records to drain. [`Ps2System::run`] stops on this; a
+    /// caller that uses [`Ps2System::step`] must check it.
+    #[inline(always)]
+    pub fn probe_halted(&self) -> bool {
+        self.probe.as_deref().is_some_and(|p| p.halt)
+    }
+
+    /// Acknowledge [`Ps2System::probe_halted`] before running on.
+    pub fn clear_probe_halt(&mut self) {
+        if let Some(p) = self.probe.as_deref_mut() {
+            p.halt = false;
+        }
+    }
+
+    /// The probe set, created on first use. While any probe is armed the
+    /// EE runs on the interpreter (the recompiler cannot report entries,
+    /// returns and block starts without per-instruction cost), so call
+    /// [`Ps2System::probe_prune`] once everything is disarmed.
+    pub fn probe_mut(&mut self) -> &mut probe::Probe {
+        self.probe.get_or_insert_with(Default::default)
+    }
+
+    pub fn probe_ref(&self) -> Option<&probe::Probe> {
+        self.probe.as_deref()
+    }
+
+    /// Drop the probe set when nothing in it is armed, returning the EE to
+    /// the recompiler.
+    pub fn probe_prune(&mut self) {
+        if self.probe.as_deref().is_some_and(probe::Probe::is_idle) {
+            self.probe = None;
+        }
     }
 
     /// Video timing region this machine was built in.
@@ -589,14 +641,15 @@ impl Ps2System {
         // One EE scope per slice: nested IOP/timer/DMA scopes hand back here.
         let _g = prof::scope(prof::Slot::Ee);
         let target = self.cycles + cycles;
-        while self.cycles < target {
+        self.clear_probe_halt();
+        while self.cycles < target && !self.probe_halted() {
             // A recognised INTC_STAT spin lasts exactly as long as the
             // register holds still; see `Bus::note_intc_poll`.
             if self.bus.ee_spinning && self.bus.intc_stat != self.bus.intc_poll_stat {
                 self.bus.ee_spinning = false;
             }
             #[cfg(all(feature = "jit", target_arch = "x86_64"))]
-            if !self.ee.idle && !self.bus.ee_spinning && self.jit.is_some() {
+            if !self.ee.idle && !self.bus.ee_spinning && self.jit.is_some() && self.probe.is_none() {
                 self.bus.now = self.cycles;
                 // Linked blocks run until about this many cycles retired;
                 // the IOP, timers and vblank then catch up. Running to the
@@ -668,7 +721,7 @@ impl Ps2System {
         for _ in 1..EE_PER_IOP {
             self.bus.now = self.cycles;
             if !self.ee.idle {
-                self.ee.step(&mut self.bus);
+                self.ee_step();
             }
             if self.frame_pos == self.vblank_start() {
                 self.bus.vblank(true);

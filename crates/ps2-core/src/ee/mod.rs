@@ -80,6 +80,13 @@ impl Cpu {
         }
     }
 
+    /// PC and delay-slot flag of the last instruction executed, and whether
+    /// a branch is in flight (the next step runs its delay slot). Probes
+    /// use these to find block starts without decoding.
+    pub(crate) fn last_executed(&self) -> (u32, bool, bool) {
+        (self.current_pc, self.in_delay, self.next_is_delay)
+    }
+
     // --- register helpers ------------------------------------------------
 
     #[inline]

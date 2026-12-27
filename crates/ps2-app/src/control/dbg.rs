@@ -350,23 +350,51 @@ pub(super) fn execute(c: &mut Controller, sys: &mut Ps2System, line: &str, owns:
 }
 
 impl Controller {
-    /// `advance_cycles` through the checked step loop, for when breakpoints,
-    /// watchpoints or a stop predicate are in play. Ends early with
-    /// `dbg.stop` set when one fires.
-    pub(super) fn dbg_advance(&mut self, sys: &mut Ps2System, cycles: u64) {
+    /// `advance_cycles_until` through the checked step loop, for when
+    /// breakpoints, watchpoints or a stop predicate are in play. Ends early
+    /// with `dbg.stop` set when one fires. Returns whether it ended early.
+    pub(super) fn dbg_advance(
+        &mut self,
+        sys: &mut Ps2System,
+        cycles: u64,
+        stop: &mut dyn FnMut(&mut Ps2System) -> bool,
+    ) -> bool {
         let target = sys.cycles.saturating_add(cycles);
         while sys.cycles < target && self.dbg.stop.is_none() {
             sys.bus.sio2.buttons = self.held;
             let budget = (target - sys.cycles).min(SLICE);
             let pred = self.dbg.pred;
-            let out = self.dbg.session.run(sys, budget, &mut |s| pred.is_some_and(|p| p.met(s)));
+            sys.clear_probe_halt();
+            let out = self
+                .dbg
+                .session
+                .run(sys, budget, &mut |s| pred.is_some_and(|p| p.met(s)) || s.probe_halted());
             self.collect(sys);
             self.dbg.stop = match out {
                 Outcome::Budget => None,
                 Outcome::Hits(hits) => hits.into_iter().next().map(|h| stop_from_hit(sys, h)),
-                Outcome::Predicate => pred.map(|p| make_stop(sys, p.reason(), p.core(), None)),
+                Outcome::Predicate => {
+                    pred.filter(|p| p.met(sys)).map(|p| make_stop(sys, p.reason(), p.core(), None))
+                }
             };
+            if stop(sys) {
+                return true;
+            }
         }
+        self.dbg.stop.is_some()
+    }
+
+    /// Start a command that lives outside this module and resumes the
+    /// machine: it makes progress from a breakpoint and sees its own stop.
+    pub(crate) fn dbg_begin(&mut self, sys: &mut Ps2System) {
+        self.dbg.stop = None;
+        self.dbg.session.begin(sys);
+    }
+
+    /// The breakpoint or watchpoint that ended such a command, as text.
+    pub(crate) fn dbg_take_stop(&mut self) -> Option<String> {
+        let stop = self.dbg.stop.take()?;
+        Some(stop.text(&self.dbg.syms))
     }
 
     /// Run `len` with `pred` as an extra stop condition; the stop that ended

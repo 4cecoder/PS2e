@@ -16,6 +16,7 @@ Each page does one job. Start with the row that matches your task.
 | Page | What it answers |
 |---|---|
 | [Agent workflow](AGENT_WORKFLOW.md) | What are the steps, from first boot to comparing a port? |
+| [Parity workflow](PARITY_WORKFLOW.md) | Where does my port first differ from the original game? |
 | [Command-line control](CLI.md) | What can `ps2ctl` do? |
 | [Headless mode](HEADLESS.md) | How do I make a fixed, repeatable run? |
 | [Debugger](DEBUGGER.md) | How do I attach LLDB or GDB? |

@@ -13,6 +13,11 @@
 //!
 //! Exit code 0 on `ok`, 1 on `err`, 2 on usage or connection problems.
 
+#[path = "../json.rs"]
+mod json;
+#[path = "../parity.rs"]
+mod parity;
+
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::net::TcpStream;
@@ -252,6 +257,17 @@ fn main() {
         }
     }
 
+    // Offline: reads two oracle files, needs no emulator.
+    if args.first().map(String::as_str) == Some("compare") {
+        let (text, code) = parity::run(&args[1..]);
+        if code == 2 {
+            eprintln!("ps2ctl compare: {text}");
+        } else {
+            println!("{text}");
+        }
+        std::process::exit(code);
+    }
+
     let stream = connect(port, wait_secs);
     let mut writer = stream.try_clone().expect("clone stream");
     let mut reader = BufReader::new(stream);
@@ -281,7 +297,7 @@ fn main() {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ps2ctl [--port N] [--wait SECS] [--batch | --agent-guide | diff <a.png> <b.png> [heatmap.png] | <command...>]\n       (try: ps2ctl help  or  ps2ctl --agent-guide)"
+        "usage: ps2ctl [--port N] [--wait SECS] [--batch | --agent-guide | diff <a.png> <b.png> [heatmap.png] | compare <expected.jsonl> <actual.jsonl> [options] [json] | <command...>]\n       (try: ps2ctl help  or  ps2ctl --agent-guide)"
     );
     std::process::exit(2);
 }
