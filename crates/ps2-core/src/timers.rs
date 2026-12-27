@@ -132,7 +132,7 @@ impl Timers {
 
     /// Earliest cycle at which [`Timers::check_irqs`] has something to find,
     /// or `u64::MAX`: the next compare match or counter wrap that would set
-    /// a flag that is still clear (or, for a compare with ZRET, restart the
+    /// an enabled flag that is still clear (or, for a compare with ZRET, restart the
     /// count). A check before that cycle finds nothing.
     pub fn next_event(&self, now: u64, region: Region) -> u64 {
         let mut due = u64::MAX;
@@ -143,14 +143,14 @@ impl Timers {
             let p = timer.cycles_per_tick(region);
             let cnt = timer.count(now, region);
             let phase = now.saturating_sub(timer.base_cycle) % p;
-            if timer.mode & MODE_EQUF == 0 || timer.mode & MODE_ZRET != 0 {
+            if timer.mode & (MODE_CMPE | MODE_EQUF) == MODE_CMPE || timer.mode & MODE_ZRET != 0 {
                 let ticks = u64::from(timer.comp.wrapping_sub(cnt));
                 // Equal right now: the crossing (if any) is found by this
                 // check; the next one is a full wrap away.
                 let ticks = if ticks == 0 { 0x1_0000 } else { ticks };
                 due = due.min(now + ticks * p - phase);
             }
-            if timer.mode & MODE_OVFF == 0 {
+            if timer.mode & (MODE_OVFE | MODE_OVFF) == MODE_OVFE {
                 let ticks = 0x1_0000 - u64::from(cnt);
                 due = due.min(now + ticks * p - phase);
             }
@@ -159,8 +159,8 @@ impl Timers {
     }
 
     /// Find the compare matches and counter wraps since the last call and
-    /// return an INTC bit mask (bit 9+t per timer). Sets EQUF/OVFF as on
-    /// hardware.
+    /// return an INTC bit mask (bit 9+t per timer). EQUF and OVFF are set
+    /// only when their interrupt is enabled.
     ///
     /// The INTC line is edge-triggered: it is raised only when the flag goes
     /// from 0 to 1 (ps2tek, "EE Timers"). A flag left set by software that
@@ -185,14 +185,12 @@ impl Timers {
             let before = timer.base.wrapping_add(prev_ticks as u16);
             let after = timer.base.wrapping_add(curr_ticks as u16);
 
-            // Overflow: the count went from 0xFFFF to 0x0000. The flag latches
-            // like EQUF does; OVFE gates the INTC line.
-            if delta >= 0x1_0000 - u64::from(before) {
-                let was_set = timer.mode & MODE_OVFF != 0;
+            // Overflow: the count went from 0xFFFF to 0x0000.
+            if delta >= 0x1_0000 - u64::from(before)
+                && timer.mode & (MODE_OVFE | MODE_OVFF) == MODE_OVFE
+            {
                 timer.mode |= MODE_OVFF;
-                if timer.mode & MODE_OVFE != 0 && !was_set {
-                    intc |= 1 << (9 + t);
-                }
+                intc |= 1 << (9 + t);
             }
 
             let crossed = delta >= 0x1_0000
@@ -203,20 +201,17 @@ impl Timers {
                     timer.comp > before || timer.comp <= after
                 };
             if crossed {
-                let was_set = timer.mode & MODE_EQUF != 0;
-                timer.mode |= MODE_EQUF;
                 if timer.mode & MODE_ZRET != 0 {
                     // ZRET: restart counting from zero on compare.
                     timer.base = 0;
                     timer.base_cycle = now;
                 }
-                // CMPE (bit 8) gates the INTC line, not the flag. The kernel
-                // free-runs T3 with MODE 0xC83 (CMPE clear) and only enables
-                // the interrupt (0x583) while its callback queue is loaded;
-                // raising INTC on a disabled compare invokes the callback
-                // dispatcher with an empty queue, which jumps through a NULL
-                // handler on the 16-bit wrap ~4.2 s after kernel init.
-                if timer.mode & MODE_CMPE != 0 && !was_set {
+                // CMPE gates the flag as well as the interrupt. If the flag
+                // were set with CMPE off, a game that enables CMPE later
+                // without clearing it would never get its interrupt
+                // (007 Nightfire waits forever at LOADING).
+                if timer.mode & (MODE_CMPE | MODE_EQUF) == MODE_CMPE {
+                    timer.mode |= MODE_EQUF;
                     intc |= 1 << (9 + t);
                 }
             }
@@ -255,15 +250,29 @@ mod tests {
     }
 
     #[test]
-    fn compare_without_cmpe_sets_flag_but_no_irq() {
+    fn compare_without_cmpe_does_nothing() {
         let mut t = Timers::new();
         // T3 as the kernel inits it: CUE on, hblank clock, CMPE clear.
         t.write(0x1000_1810, 0xC83, 0);
         t.write(0x1000_1820, 0xFFFF, 0);
         let at_comp = 0xFFFF * R.ee_hblank_div() * 2;
         assert_eq!(t.check_irqs(at_comp, R), 0);
-        // EQUF still latches as a status flag.
-        assert_ne!(t.read(0x1000_1810, at_comp, R) & (1 << 10), 0);
+        assert_eq!(t.read(0x1000_1810, at_comp, R) & (1 << 10), 0);
+        assert_eq!(t.next_event(at_comp, R), u64::MAX);
+    }
+
+    /// 007 Nightfire: a movie leaves T1 running past its compare value with
+    /// CMPE off; the game then sets CMPE without clearing flags and waits
+    /// for the interrupt.
+    #[test]
+    fn a_match_while_disabled_does_not_block_the_next_interrupt() {
+        let mut t = Timers::new();
+        t.write(0x1000_0810, 0x82, 0);
+        t.write(0x1000_0820, 100, 0);
+        let past = 200 * 256 * 2;
+        assert_eq!(t.check_irqs(past, R), 0);
+        t.write(0x1000_0810, 0x182, past);
+        assert_eq!(t.check_irqs(past * 2, R), 1 << 10);
     }
 
     #[test]
@@ -310,11 +319,11 @@ mod tests {
     }
 
     #[test]
-    fn overflow_without_ovfe_latches_flag_only() {
+    fn overflow_without_ovfe_does_nothing() {
         let mut t = Timers::new();
         t.write(0x1000_0810, 0x80, 0);
         assert_eq!(t.check_irqs(WRAP, R), 0);
-        assert_ne!(t.read(0x1000_0810, WRAP, R) & (1 << 11), 0);
+        assert_eq!(t.read(0x1000_0810, WRAP, R) & (1 << 11), 0);
     }
 
     #[test]

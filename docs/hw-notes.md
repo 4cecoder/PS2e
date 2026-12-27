@@ -125,15 +125,15 @@ the BIOS reimplementation project (`PS2BiosRebuild`).
 - Tn_MODE: bits 0-1 CLKS, bit 7 CUE (count enable), bit 8 CMPE (compare
   interrupt enable), bit 10 EQUF (equal flag, W1C), bit 11 OVFF. Writing
   MODE clears COUNT.
-- **CMPE gates the INTC line, not the flag**: a compare match always
-  latches EQUF (no new event until a MODE write with bit 10 rearms it),
-  but only raises INTC when bit 8 is set. The kernel *free-runs* T3 with
-  MODE 0xC83 / COMP 0xFFFF at init — CUE on, CMPE off — and only enables
-  the interrupt while its callback queue is loaded (0x583 + COMP =
-  next-callback delay; back to 0x483 when the queue drains). Raising
-  INTC on a CMPE-clear compare produces a spurious TIM3 exactly at the
-  16-bit wrap, 65535 hblanks ≈ 4.2 s after kernel init, which crashes
-  the callback dispatcher (below).
+- **CMPE and OVFE gate the flags as well as the interrupt** (matches PCSX2
+  `Counters.cpp`, read not copied; confirmed by a game): a compare match sets
+  EQUF and raises INTC only when CMPE is on, and a wrap sets OVFF only when
+  OVFE is on. 007 Nightfire depends on it: T1 passes its compare value with
+  CMPE off, then the game writes MODE 0x182 without clearing flags and waits
+  for the interrupt. With EQUF already set it stayed at LOADING forever.
+  The kernel free-runs T3 with MODE 0xC83 / COMP 0xFFFF (CMPE off) and enables
+  the interrupt only while its callback queue is loaded (0x583, then back to
+  0x483). An interrupt with CMPE off would crash its dispatcher (below).
 - **Timer interrupts are edge-triggered** (documented): INTC is raised only
   when EQUF (bit 10) or OVFF (bit 11) goes from 0 to 1. Source: ps2tek,
   "EE Timers" (psi-rockin.github.io/ps2tek), which also says Harry Potter and
@@ -144,12 +144,8 @@ the BIOS reimplementation project (`PS2BiosRebuild`).
   compare match with EQUF already set raises nothing, and the overflow
   interrupt (OVFE) follows the same rule. `overflow_is_edge_triggered` and
   `stale_equf_blocks_compare_interrupt` pin both.
-- **Overflow** (documented for OVFE/OVFF semantics, ps2tek; inferred for the
-  flag latching when OVFE is clear): COUNT going 0xFFFF -> 0 sets OVFF and
-  raises INTC only if OVFE is set. PCSX2 sets the flag only when OVFE is
-  set; we latch it unconditionally, the same way EQUF latches without CMPE,
-  because no source distinguishes the two. Nothing in the BIOS or the games
-  tried so far reads OVFF with OVFE clear.
+- **Overflow** (documented, ps2tek): COUNT going 0xFFFF -> 0 raises INTC and
+  sets OVFF, only if OVFE is on.
 - **ZRET** (documented, ps2tek "Clear counter when it reaches compare
   value"): the count restarts at a compare match whether or not EQUF is
   already set; only the interrupt is edge-gated. `next_event` therefore keeps
