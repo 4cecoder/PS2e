@@ -135,6 +135,16 @@ the BIOS reimplementation project (`PS2BiosRebuild`).
   Tests: `a_branch_after_several_writes_sees_the_value_from_before_the_first`
   and `random_integer_writes_and_branches_agree`.
 
+## VU I register timing
+
+- An instruction pair with the `I` bit loads its lower word into `I` **after**
+  the upper instruction beside it runs. That instruction reads the old `I`; the
+  next pair reads the new one.
+- **Seen in:** Ed, Edd n Eddy: The Mis-Edventures (SLUS-21260). It builds each
+  GIFtag with a chain of `MAXi`, each using the constant of the pair before.
+  Loading `I` first shifts the tag by one word, and the ground, sky and
+  characters are not drawn.
+
 ## EE timers (learned during OSDSYS bring-up)
 
 - Tn_MODE: bits 0-1 CLKS, bit 7 CUE (count enable), bit 8 CMPE (compare

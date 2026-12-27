@@ -462,13 +462,12 @@ impl Vu1 {
             let lower = u32::from_le_bytes(self.micro[a..a + 4].try_into().unwrap());
             let upper = u32::from_le_bytes(self.micro[a + 4..a + 8].try_into().unwrap());
             let next = branch.take();
-            if upper & (1 << 31) != 0 {
-                // I bit: the lower slot holds a 32-bit float constant that
-                // this very pair's upper instruction may use.
-                self.i = f32::from_bits(lower);
-            }
             self.exec_upper(pc, upper);
-            if upper & (1 << 31) == 0 {
+            if upper & (1 << 31) != 0 {
+                // I bit: the lower slot holds a 32-bit constant for I. The
+                // upper instruction beside it still read the old I.
+                self.i = f32::from_bits(lower);
+            } else {
                 self.exec_lower(gs, gif, pc, lower, &mut branch);
             }
             self.flag_pipe[slot] = [self.mac, self.status];
@@ -1277,20 +1276,24 @@ mod tests {
     }
 
     #[test]
-    fn i_bit_loads_float_constant() {
+    fn i_bit_constant_reaches_the_next_pair() {
         let mut vu = Vu1::new();
-        vu.vf[1] = [f32::to_bits(2.0); 4];
-        // MULi.xyzw vf03, vf01, I with I=0.5 (I bit), then E-bit pair.
-        let muli = (1 << 31) | (0xF << 21) | (1 << 11) | (3 << 6) | 0x1E;
+        // How Ed, Edd n Eddy builds a GIFtag: each MAXi vf31, vf00, I takes
+        // the constant of the pair before it, and carries the next one.
+        let maxi = |dest: u32| (dest << 21) | (31 << 6) | 0x1D;
+        let i = 1 << 31;
         run_prog(
             &mut vu,
             &[
-                (muli, f32::to_bits(0.5)),
+                (i | 0x2FF, 1),
+                (i | maxi(8), 0x1000_0000),
+                (i | maxi(4), 0xE),
+                (maxi(2), 0x8000_033C),
                 (1 << 30, 0x8000_033C),
                 (0, 0x8000_033C),
             ],
         );
-        assert_eq!(f32::from_bits(vu.vf[3][2]), 1.0);
+        assert_eq!(vu.vf[31][..3], [1, 0x1000_0000, 0xE]);
     }
 
     #[test]

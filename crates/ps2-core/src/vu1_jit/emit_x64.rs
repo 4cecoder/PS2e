@@ -55,7 +55,7 @@ fn load_vi_for_branch(ops: &mut Ops, r: u32, hz: Hazard) {
 // --- per-pair emission ---------------------------------------------------
 
 /// One instruction pair, in the order the interpreter runs it: age the flag
-/// pipeline, take the I bit's constant, upper, then lower.
+/// pipeline, upper, then lower or the I bit's constant.
 pub fn pair(ops: &mut Ops, pc: u16, upper: u32, lower: u32, hz: Hazard) {
     let ibit = upper & (1 << 31) != 0;
     if hz.clear_before {
@@ -81,12 +81,12 @@ pub fn pair(ops: &mut Ops, pc: u16, upper: u32, lower: u32, hz: Hazard) {
     if !ibit && lower_reads_flags(lower) {
         flag_load(ops);
     }
-    if ibit {
-        // The lower word is a float constant this pair's upper may use.
-        dynasm!(ops ; .arch x64 ; mov DWORD [rbx + i_off()], lower as i32);
-    }
     if !upper_is_nop(upper) && !upper_native(ops, upper) {
         call_upper(ops, pc, upper);
+    }
+    if ibit {
+        // The lower word is the next I; this pair's upper read the old one.
+        dynasm!(ops ; .arch x64 ; mov DWORD [rbx + i_off()], lower as i32);
     }
     if !ibit && !lower_is_nop(lower) && !lower_native(ops, pc, lower, hz) {
         call_lower(ops, pc, lower);

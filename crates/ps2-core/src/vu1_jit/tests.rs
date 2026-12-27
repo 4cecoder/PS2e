@@ -207,8 +207,8 @@ fn straight_line_arithmetic_agrees() {
 }
 
 #[test]
-fn the_i_bit_hands_its_constant_to_the_same_pair() {
-    // MULi vf5, vf3, I with the constant in the lower slot.
+fn the_i_bit_hands_its_constant_to_the_next_pair() {
+    // MULi vf5, vf3, I uses the old I; ADDi uses this pair's constant.
     agree(&[
         (upper(0x1E, 0xF, 0, 3, 5) | (1 << 31), 0x4048_0000),
         (upper(0x22, 0xF, 0, 5, 6), NOP_LOWER), // ADDi vf6, vf5, I
