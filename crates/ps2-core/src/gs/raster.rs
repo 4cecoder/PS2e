@@ -2150,24 +2150,29 @@ impl Painter<'_> {
         // those sample VRAM directly. So does a span too short to use up
         // the chunks it would decode, as in a scene of small triangles.
         const SHORT_SPAN: i64 = 24;
-        let direct = {
-            let span = (a.xe - a.xs) as i64;
+        let span = (a.xe - a.xs) as i64;
+        let direct = span < SHORT_SPAN || {
             let mut end = a.uv;
             end.step(span);
             let (us, vs) = a.uv.uv(&pipe.tex);
             let (ue, ve) = end.uv(&pipe.tex);
-            span < SHORT_SPAN || (ve as i64 - vs as i64).abs() >= 256 || (ue as i64 - us as i64).abs() > 256 * (2 * span + 8)
+            (ve as i64 - vs as i64).abs() >= 256 || (ue as i64 - us as i64).abs() > 256 * (2 * span + 8)
         };
         for px in a.xs..=a.xe {
-            let (u, v) = if DIV {
-                let uv = stq_coords(&stq, exp, &pipe.tex);
+            let (stq_now, lin_now, now) = (stq, lin, acc);
+            if DIV {
                 plane_step(&mut stq, &dstq, 1);
-                uv
             } else {
-                let uv = (plane_uv(lin[0]), plane_uv(lin[1]));
                 plane_step(&mut lin, &dlin, 1);
-                uv
-            };
+            }
+            plane_step(&mut acc, d, 1);
+            let z = plane_z(now[P_Z]) & pipe.zmask;
+            // A pixel that fails the depth test changes nothing, whatever
+            // the alpha test says: skip its divide and its texels.
+            if ztest.on && !ztest.test(canvas, row, px as u32, z) {
+                continue;
+            }
+            let (u, v) = if DIV { stq_coords(&stq_now, exp, &pipe.tex) } else { (plane_uv(lin_now[0]), plane_uv(lin_now[1])) };
             let texel = if direct {
                 if BIL { self.sample_bilinear_direct(tf, u, v) } else { self.texel(u >> 8, v >> 8) }
             } else if BIL {
@@ -2175,9 +2180,8 @@ impl Painter<'_> {
             } else {
                 self.cached_texel(0, u >> 8, v >> 8)
             };
-            let (cr, cg, cb, ca) = (plane_u8(acc[0]), plane_u8(acc[1]), plane_u8(acc[2]), plane_u8(acc[3]));
-            let (z, f) = (plane_z(acc[P_Z]) & pipe.zmask, plane_u8(acc[P_F]));
-            plane_step(&mut acc, d, 1);
+            let (cr, cg, cb, ca) = (plane_u8(now[0]), plane_u8(now[1]), plane_u8(now[2]), plane_u8(now[3]));
+            let f = plane_u8(now[P_F]);
             let ta = texel >> 24;
             let a8 = if tcc { ((ta * ca) >> 7).min(255) } else { ca };
             let (mut write_z, mut keep_dst_alpha) = (true, false);
@@ -2208,15 +2212,8 @@ impl Painter<'_> {
                     }
                 }
             }
-            if ztest.on {
-                let zok = if write_z {
-                    ztest.pass(canvas, row, px as u32, z)
-                } else {
-                    ztest.test(canvas, row, px as u32, z)
-                };
-                if !zok {
-                    continue;
-                }
+            if ztest.on && write_z {
+                ztest.pass(canvas, row, px as u32, z);
             }
             let mut out = Modulate::new(cr, cg, cb, ca, tcc).apply(texel);
             if pipe.fge {

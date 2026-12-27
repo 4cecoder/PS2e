@@ -33,6 +33,8 @@ who port or decompile PS2 games. Take anything here that is useful.
 | [16-bit frames and Z buffers](#11-16-bit-frames-and-z-buffers) | Yes | Documented | Kept |
 | [Voice loop address](#12-voice-loop-address) | Yes | Observed | Kept |
 | [Window design](#13-window-design) | No | Pictures | Kept |
+| [Palette lost in a flush](#14-palette-lost-in-a-flush) | Yes | Test | Kept |
+| [Speed on Apple silicon](#15-speed-on-apple-silicon) | No | Measured | Kept |
 | Timer interrupt on every match | Yes | Contradicted | **Dropped** |
 | EE access to `0x1D000000` | Yes | One write seen | **Not included** |
 | Tests, hooks and docs | No | | Kept |
@@ -156,6 +158,35 @@ who port or decompile PS2 games. Take anything here that is useful.
 - **Check:** `ps2e --disc <image> --ui-shots <dir>` writes a picture of every
   screen.
 - **Font:** Inter, under the SIL Open Font License in `assets/inter/`.
+
+### 14. Palette lost in a flush
+
+- **What was wrong:** queueing a primitive can draw the queue first. That
+  freed the block the new primitive's palette was already in, and the next
+  palette was written over it. The primitive was drawn in the wrong colours.
+- **Fix:** a flush keeps the blocks; they are freed only when no primitive
+  can refer to one.
+- **Where:** `gs/raster.rs`, `ClutPool`.
+- **Check:** `a_palette_survives_the_flush_its_own_primitive_causes`.
+
+### 15. Speed on Apple silicon
+
+Every step gives the same picture as before (frame hashes compared).
+
+| Change | Where |
+|---|---|
+| Workers draw while the GS thread decodes the next primitives | `gs/lanes.rs` |
+| Depth is tested before the texture is read | `gs/raster.rs`, `fast_tri_row` |
+| VIF1 and XGKICK take whole blocks instead of single words | `vif.rs`, `gif.rs` |
+| Divides, conversions, MAX, MINI, CLIP and flag tests are translated | `vu1_jit/emit_a64.rs` |
+| Flags are computed only where something can read them | `vu1_jit/shared.rs`, `flag_uses` |
+| 48 VU1 programs stay translated instead of 8 | `vu1_jit/mod.rs` |
+| The emulator and drawing threads ask for the fast cores | `thread_priority.rs` |
+
+- **Measured:** 300 frames of the first yard in The Mis-Edventures on an M1:
+  360 to 238 billion instructions, system time 9 s to 1.7 s. On an x86-64
+  machine limited to 8 cores: 15 to 24 frames per second.
+- **Check:** `random_flag_programs_agree`, `quadwords_match_single_words`.
 
 ## Answers to the review of pull request 1
 
