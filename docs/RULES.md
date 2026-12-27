@@ -132,6 +132,24 @@ yourself after changing the IOP or its recompiler:
 cargo test --release -p ps2-core --features jit --test iop_jit_diff -- --ignored
 ```
 
+## Keep builds fast and small
+
+| Do this | Why |
+|---|---|
+| Install [sccache](https://github.com/mozilla/sccache) and set the two lines below | Every checkout and branch reuses compiled dependencies |
+| Test one crate: `cargo test -p ps2-core --features jit,threads` | Skips the window and graphics code, which is most of the build |
+| Run `tools/clean_builds.sh` now and then | Lists build directories by size. `--apply` deletes those unused for a week |
+
+In `~/.cargo/config.toml`, with a size limit so the cache cannot fill the disk:
+
+```toml
+[build]
+rustc-wrapper = "sccache"
+
+[env]
+SCCACHE_CACHE_SIZE = "10G"
+```
+
 ## Before you submit
 
 - [ ] `cargo test --workspace --locked` passes on ARM and on x86-64.

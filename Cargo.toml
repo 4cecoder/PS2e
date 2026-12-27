@@ -8,11 +8,16 @@ license = "MIT"
 
 # The emulator hot loops need optimization even for debug builds, but keep our
 # own crates light for fast iteration; dependencies get full optimization.
+# Line tables keep file and line in backtraces. Full debug information makes the
+# build directory several times larger; `--config profile.dev.debug=true` brings
+# it back for one build.
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 [profile.release]
 lto = true
