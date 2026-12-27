@@ -7,6 +7,25 @@ the sibling project PS1e: lightweight, component-oriented like the real
 hardware, and designed as a bring-up/verification tool for the custom BIOS
 reimplementation project (`PS2BiosRebuild`).
 
+## In short
+
+- `ps2-core` is the machine. It does not know about windows, files or sockets.
+- `ps2-app` is the program around it: the window, headless mode and the
+  `ps2ctl` control port.
+- `ps2-debug` lets LLDB and GDB attach.
+- The interpreters define correct behaviour. The x86-64 recompilers must match
+  them.
+- The EE and IOP advance together in small steps, so every run can be
+  repeated exactly.
+
+| Section | What it answers |
+|---|---|
+| [Goals](#goals) | What is PS2e for? |
+| [Workspace layout](#workspace-layout) | Which crate does what? |
+| [Component map](#component-map-ps2-core) | Which file holds which part of the machine? |
+| [Decisions](#decisions) | Why is it built this way? |
+| [Milestones](#milestones) | What is finished? |
+
 ## Goals
 
 - Lightweight and fast native app (Windows/macOS/Linux).
@@ -32,25 +51,201 @@ Planned crates:
 | ----------- | ----------------------------------------------------------- |
 | `ps2-wasm`  | wasm bindings for a browser front-end.                       |
 
+## Component map (ps2-core)
+
+```
+ps2-core/src/
+├── lib.rs        # Ps2System: EE + IOP interleave (8:1), JIT chains to the next due event, idle skipping, save states, power cycle
+├── bus.rs        # Both memory maps, MMIO dispatch, EE/IOP DMA, INTC/DMAC, CDVD + mechacon NVRAM, SIO2, TLB, TTY and kputs capture
+├── cheats.rs     # pnach patches, grouped by [Name] section, applied at vblank through the debugger's poke path
+├── sif.rs        # SIF mailboxes/flags/control + SIF0/SIF1 FIFOs
+├── timers.rs     # EE timers (lazy counts, compare interrupts)
+├── gif.rs        # GIF tag parser (packed/reglist/image) feeding the GS
+├── vif.rs        # VIF0/VIF1 command parser and UNPACK expansion into VU memory
+├── vu1.rs        # VU micro interpreter: VU1, VU0 micro mode and VU0 macro mode
+├── vu1_jit/      # VU1 recompiler, cached per microprogram image
+├── jit_arena.rs  # RWX bump arena shared by the three recompilers
+├── prof.rs       # `profile` feature: TSC scopes, instruction/PC histograms
+├── ee/
+│   ├── mod.rs    # R5900 interpreter (128-bit GPRs, MMI, COP2 macro, branch delay slots)
+│   ├── cop0.rs   # Status/Cause/EPC, exceptions, ERET, interrupt gating
+│   ├── fpu.rs    # COP1 (non-IEEE single-precision; host f32 approximation for now)
+│   ├── issue.rs  # Dual-issue cost model, shared by the interpreter and the JIT
+│   └── jit/      # x86-64 recompiler: block cache (mod.rs), emitter (emit.rs), bus helpers
+├── iop/
+│   ├── mod.rs    # R3000A interpreter (load delay slots, PS1-style COP0)
+│   └── jit/      # IOP recompiler: short directly-linked blocks, ending at any non-RAM access
+├── ipu/
+│   ├── mod.rs    # MPEG-2 macroblock decoder: registers, both FIFOs, bit reader, every command
+│   ├── vlc.rs    # The variable-length code tables
+│   └── pixel.rs  # IDCT and colour conversion
+├── gs/
+│   ├── front.rs  # EE-side GS: privileged registers, CSR/IMR, command stream to the worker, deinterlace compositing
+│   ├── mod.rs    # Registers, vertex kick, IMAGE/local transfers, VRAM accessors, scanout, internal 2x
+│   ├── layout.rs # Hardware page/block/column addressing for every pixel format
+│   ├── canvas.rs # VRAM as a canvas the row-banded worker pool can share
+│   ├── clut.rs   # The 1 KB CLUT buffer and TEX0's CLD semantics
+│   └── raster.rs # Triangle/sprite rasterization, texture row cache, mipmaps, fog, fast row loops, blending
+└── spu2/
+    ├── mod.rs    # Registers, transfer engine, ADMA ring, MMIX routing, mixer
+    ├── voice.rs  # ADPCM decode, Gaussian interpolation, ADSR envelopes
+    └── reverb.rs # Reverb unit (nocash formula at 24 kHz over ESA..EEA)
+```
+
+Not yet split out: a full 10-channel `dmac/` — the channels live in `bus.rs`,
+and SIF2 is still a stub. Scheduling is a due-time table (`Bus::timers_due`,
+`Timers::next_event`, `Spu2::next_due`) that bounds idle jumps and JIT chains
+rather than an event queue; timers, deferred DMA and SPU2 completions still
+fire from the catch-up tick.
+
 ## Decisions
 
-| Decision | Choice | Why |
-| -------- | ------ | --- |
-| CPU execution | Interpreters (`match`-based) as the reference; x86-64 recompilers for the EE (`ee/jit/`), the IOP (`iop/jit/`) and VU1 (`vu1_jit/`) behind the `jit` feature, sharing one RWX arena (`jit_arena.rs`, dynasm) | The interpreters stay authoritative and wasm-safe. The EE recompiler translates blocks that keep registers in the `Cpu` struct, calls back into the interpreter for anything it does not translate, and ends blocks at control flow so exceptions/branches keep the interpreter's semantics; a chain of linked blocks runs to the next due event, then the IOP/timers/vblank advance by the same cycles. The IOP recompiler ends a block at any access that leaves IOP RAM. Both cores skip stepping while spinning in their kernel idle loops (only an interrupt can move them). `--no-jit` interprets all three; the debugger always steps the interpreters. |
-| GS rendering | Software rasterizer over VRAM in the hardware page/block/column layout (`gs/layout.rs`), on a worker thread behind `GsFront` (`threads` feature) | Accuracy and debuggability first, same as PS1e. The real layout matters: games pack CLUTs and overlay formats in ways a linear model breaks. Everything the EE can observe (CSR/IMR, SIGNAL/FINISH, display registers) is decided on the EE side at enqueue time, so the worker only owns VRAM and stays deterministic. wgpu only uploads the final framebuffer. |
-| BIOS | LLE only, SCPH-50000 as the reference image | The emulator must faithfully run the original BIOS so it can validate the reimplemented one. No HLE hooks in the execution path. |
-| TTY observation | Watch writes to the EE SIO TXFIFO (0x1000F180) | The kernel's debug output channel. Pure observation, no effect on execution — safe for BIOS bring-up. |
-| Bus design | Concrete fields + address `match` dispatch, no traits | Simplicity and speed; avoids generics. Same as PS1e. |
-| EE↔IOP timing | Alternating slices at the 8:1 clock ratio (EE 294.912 MHz : IOP 36.864 MHz) as the reference; under the recompilers the EE runs a linked chain to the next due event and the IOP/timers/vblank replay the same span, and with both cores idle the machine jumps to that event | Simple and deterministic, and bit-identical to the interpreter's interleave, which `iop_jit_diff.rs` checks instruction by instruction. |
-| Address translation | KSEG0/1 fold, real EE TLB for mapped segments with a 1024-entry translation cache and a one-page instruction-fetch cache | Games map their own pages; the caches keep the common case at a compare and a load. |
-| Cycle counting | 1 cycle per EE issue group: an 8-byte-aligned, hazard-free ALU(+load/store) couple dual-issues (`ee/issue.rs`), everything else is 1 cycle/instruction | The R5900 pairs most integer ops; without this, fixed CPU delay loops (PS2LOGO's boot pacing) ran ~2x long. The model is position-based (aligned couples only, reset across control flow) so JIT block seams cannot split a pair, and one pure function serves both the interpreter and the JIT — the bit-identical-frames protocol depends on both counting alike. Memory wait states still unmodeled. |
-| Profiling | `--features profile`: rdtsc scope accounting per subsystem plus EE/IOP instruction and PC histograms; `crates/ps2-core/examples/{gs,ee,iop}_bench.rs` | Sampling profilers need elevation on the development box; the scopes answer "which subsystem" and the histograms "which loop" cheaply. |
-| Logging | `tracing` with per-component targets (`ps2_core::ee::cpu`, `ps2_core::tty`, …) | Fine-grained runtime filtering through `--log`. No static max-level feature is configured, so a release build still pays the filter check. |
-| Unimplemented ops/MMIO | EE: log at `error` and panic. IOP: raise Reserved Instruction, as hardware does. VU1: warn once per opcode and run the slot as a nop. MMIO: warn once per register and shadow. | On the EE, silently continuing past an unknown instruction corrupts state, and a loud stop with context is the iteration loop. The IOP's own kernel reports the exception, which is the more useful instrument; a VU1 pair we cannot decode carries nothing that stopping would recover. |
-| Save states | `serde` + `postcard` over the component structs, versioned by `STATE_VERSION` in `lib.rs` and bumped whenever a serialized layout changes; the front-end wraps the blob in a zstd frame | Host-owned assets stay outside the state and are carried across a load by one path (`Ambient`): the BIOS by fingerprint, and the disc, memory card and NVRAM because rolling back storage the guest has already written through would corrupt it. |
-| Debugger | PS1e `psx-debug` design: polled TCP, no threads, `pump(&mut sys, budget)`; one gdb-remote port per core instead of gdb multiprocess extensions | The cores are lock-stepped 8:1, so halting either target halts the whole machine and per-core ports keep the single-thread protocol LLDB already speaks. EE registers are presented as 64-bit GPR/LO/HI (low halves; MMI upper halves, LO1/HI1, SA not exposed) under a `mips64el` triple so doubleword ops disassemble. Write watchpoints (`Z2`) are polled per instruction against a byte snapshot — slow but exact, and they catch DMA writes too. DMA writes are attributed to their engine in the stop reply. Debugger memory access goes through side-effect-free `peek8`/`poke8`; MMIO whose read is a plain load of state (GS privileged registers, timers, DMAC, INTC, SIF) is served, FIFOs and handshakes are refused. |
+### CPU execution
+
+**Choice:** Interpreters (`match`-based) as the reference; x86-64 recompilers
+for the EE (`ee/jit/`), the IOP (`iop/jit/`) and VU1 (`vu1_jit/`) behind the
+`jit` feature, sharing one RWX arena (`jit_arena.rs`, dynasm)
+
+**Why:** The interpreters stay authoritative and wasm-safe. The EE recompiler
+translates blocks that keep registers in the `Cpu` struct, calls back into the
+interpreter for anything it does not translate, and ends blocks at control flow
+so exceptions/branches keep the interpreter's semantics; a chain of linked
+blocks runs to the next due event, then the IOP/timers/vblank advance by the
+same cycles. The IOP recompiler ends a block at any access that leaves IOP RAM.
+Both cores skip stepping while spinning in their kernel idle loops (only an
+interrupt can move them). `--no-jit` interprets all three; the debugger always
+steps the interpreters.
+
+### GS rendering
+
+**Choice:** Software rasterizer over VRAM in the hardware page/block/column
+layout (`gs/layout.rs`), on a worker thread behind `GsFront` (`threads`
+feature)
+
+**Why:** Accuracy and debuggability first, same as PS1e. The real layout
+matters: games pack CLUTs and overlay formats in ways a linear model breaks.
+Everything the EE can observe (CSR/IMR, SIGNAL/FINISH, display registers) is
+decided on the EE side at enqueue time, so the worker only owns VRAM and stays
+deterministic. wgpu only uploads the final framebuffer.
+
+### BIOS
+
+**Choice:** LLE only, SCPH-50000 as the reference image
+
+**Why:** The emulator must faithfully run the original BIOS so it can validate
+the reimplemented one. No HLE hooks in the execution path.
+
+### TTY observation
+
+**Choice:** Watch writes to the EE SIO TXFIFO (0x1000F180)
+
+**Why:** The kernel's debug output channel. Pure observation, no effect on
+execution — safe for BIOS bring-up.
+
+### Bus design
+
+**Choice:** Concrete fields + address `match` dispatch, no traits
+
+**Why:** Simplicity and speed; avoids generics. Same as PS1e.
+
+### EE↔IOP timing
+
+**Choice:** Alternating slices at the 8:1 clock ratio (EE 294.912 MHz : IOP
+36.864 MHz) as the reference; under the recompilers the EE runs a linked chain
+to the next due event and the IOP/timers/vblank replay the same span, and with
+both cores idle the machine jumps to that event
+
+**Why:** Simple and deterministic, and bit-identical to the interpreter's
+interleave, which `iop_jit_diff.rs` checks instruction by instruction.
+
+### Address translation
+
+**Choice:** KSEG0/1 fold, real EE TLB for mapped segments with a 1024-entry
+translation cache and a one-page instruction-fetch cache
+
+**Why:** Games map their own pages; the caches keep the common case at a
+compare and a load.
+
+### Cycle counting
+
+**Choice:** 1 cycle per EE issue group: an 8-byte-aligned, hazard-free
+ALU(+load/store) couple dual-issues (`ee/issue.rs`), everything else is 1
+cycle/instruction
+
+**Why:** The R5900 pairs most integer ops; without this, fixed CPU delay loops
+(PS2LOGO's boot pacing) ran ~2x long. The model is position-based (aligned
+couples only, reset across control flow) so JIT block seams cannot split a
+pair, and one pure function serves both the interpreter and the JIT — the
+bit-identical-frames protocol depends on both counting alike. Memory wait
+states still unmodeled.
+
+### Profiling
+
+**Choice:** `--features profile`: rdtsc scope accounting per subsystem plus
+EE/IOP instruction and PC histograms;
+`crates/ps2-core/examples/{gs,ee,iop}_bench.rs`
+
+**Why:** Sampling profilers need elevation on the development box; the scopes
+answer "which subsystem" and the histograms "which loop" cheaply.
+
+### Logging
+
+**Choice:** `tracing` with per-component targets (`ps2_core::ee::cpu`,
+`ps2_core::tty`, …)
+
+**Why:** Fine-grained runtime filtering through `--log`. No static max-level
+feature is configured, so a release build still pays the filter check.
+
+### Unimplemented ops/MMIO
+
+**Choice:** EE: log at `error` and panic. IOP: raise Reserved Instruction, as
+hardware does. VU1: warn once per opcode and run the slot as a nop. MMIO: warn
+once per register and shadow.
+
+**Why:** On the EE, silently continuing past an unknown instruction corrupts
+state, and a loud stop with context is the iteration loop. The IOP's own kernel
+reports the exception, which is the more useful instrument; a VU1 pair we
+cannot decode carries nothing that stopping would recover.
+
+### Save states
+
+**Choice:** `serde` + `postcard` over the component structs, versioned by
+`STATE_VERSION` in `lib.rs` and bumped whenever a serialized layout changes;
+the front-end wraps the blob in a zstd frame
+
+**Why:** Host-owned assets stay outside the state and are carried across a load
+by one path (`Ambient`): the BIOS by fingerprint, and the disc, memory card and
+NVRAM because rolling back storage the guest has already written through would
+corrupt it.
+
+### Debugger
+
+**Choice:** PS1e `psx-debug` design: polled TCP, no threads, `pump(&mut sys,
+budget)`; one gdb-remote port per core instead of gdb multiprocess extensions
+
+**Why:** The cores are lock-stepped 8:1, so halting either target halts the
+whole machine and per-core ports keep the single-thread protocol LLDB already
+speaks. EE registers are presented as 64-bit GPR/LO/HI (low halves; MMI upper
+halves, LO1/HI1, SA not exposed) under a `mips64el` triple so doubleword ops
+disassemble. Write watchpoints (`Z2`) are polled per instruction against a byte
+snapshot — slow but exact, and they catch DMA writes too. DMA writes are
+attributed to their engine in the stop reply. Debugger memory access goes
+through side-effect-free `peek8`/`poke8`; MMIO whose read is a plain load of
+state (GS privileged registers, timers, DMAC, INTC, SIF) is served, FIFOs and
+handshakes are refused.
 
 ## Milestones
+
+| # | Milestone | Status |
+|---|---|---|
+| 1 | EE bring-up | Done |
+| 2 | IOP and SIF | Done |
+| 3 | DMAC, GIF and GS | Done |
+| 4 | CDVD and ELF loading | Done |
+| 5 | VU, VIF, IPU, SPU2 and pads | Mostly done |
+| 6 | Front-end and speed | In progress |
+
+### Details
 
 1. **EE bring-up** *(done)* — R5900 interpreter + bus + BIOS load; runs
    SCPH-50000 through full kernel init to the DECI2 manager banner.
@@ -123,50 +318,3 @@ Planned crates:
    persist (docs/hw-notes.md). Next: re-measure the small-triangle
    rushes now that the batch is banded across the pool, and the wasm
    front-end.
-
-## Component map (ps2-core)
-
-```
-ps2-core/src/
-├── lib.rs        # Ps2System: EE + IOP interleave (8:1), JIT chains to the next due event, idle skipping, save states, power cycle
-├── bus.rs        # Both memory maps, MMIO dispatch, EE/IOP DMA, INTC/DMAC, CDVD + mechacon NVRAM, SIO2, TLB, TTY and kputs capture
-├── cheats.rs     # pnach patches, grouped by [Name] section, applied at vblank through the debugger's poke path
-├── sif.rs        # SIF mailboxes/flags/control + SIF0/SIF1 FIFOs
-├── timers.rs     # EE timers (lazy counts, compare interrupts)
-├── gif.rs        # GIF tag parser (packed/reglist/image) feeding the GS
-├── vif.rs        # VIF0/VIF1 command parser and UNPACK expansion into VU memory
-├── vu1.rs        # VU micro interpreter: VU1, VU0 micro mode and VU0 macro mode
-├── vu1_jit/      # VU1 recompiler, cached per microprogram image
-├── jit_arena.rs  # RWX bump arena shared by the three recompilers
-├── prof.rs       # `profile` feature: TSC scopes, instruction/PC histograms
-├── ee/
-│   ├── mod.rs    # R5900 interpreter (128-bit GPRs, MMI, COP2 macro, branch delay slots)
-│   ├── cop0.rs   # Status/Cause/EPC, exceptions, ERET, interrupt gating
-│   ├── fpu.rs    # COP1 (non-IEEE single-precision; host f32 approximation for now)
-│   ├── issue.rs  # Dual-issue cost model, shared by the interpreter and the JIT
-│   └── jit/      # x86-64 recompiler: block cache (mod.rs), emitter (emit.rs), bus helpers
-├── iop/
-│   ├── mod.rs    # R3000A interpreter (load delay slots, PS1-style COP0)
-│   └── jit/      # IOP recompiler: short directly-linked blocks, ending at any non-RAM access
-├── ipu/
-│   ├── mod.rs    # MPEG-2 macroblock decoder: registers, both FIFOs, bit reader, every command
-│   ├── vlc.rs    # The variable-length code tables
-│   └── pixel.rs  # IDCT and colour conversion
-├── gs/
-│   ├── front.rs  # EE-side GS: privileged registers, CSR/IMR, command stream to the worker, deinterlace compositing
-│   ├── mod.rs    # Registers, vertex kick, IMAGE/local transfers, VRAM accessors, scanout, internal 2x
-│   ├── layout.rs # Hardware page/block/column addressing for every pixel format
-│   ├── canvas.rs # VRAM as a canvas the row-banded worker pool can share
-│   ├── clut.rs   # The 1 KB CLUT buffer and TEX0's CLD semantics
-│   └── raster.rs # Triangle/sprite rasterization, texture row cache, mipmaps, fog, fast row loops, blending
-└── spu2/
-    ├── mod.rs    # Registers, transfer engine, ADMA ring, MMIX routing, mixer
-    ├── voice.rs  # ADPCM decode, Gaussian interpolation, ADSR envelopes
-    └── reverb.rs # Reverb unit (nocash formula at 24 kHz over ESA..EEA)
-```
-
-Not yet split out: a full 10-channel `dmac/` — the channels live in `bus.rs`,
-and SIF2 is still a stub. Scheduling is a due-time table (`Bus::timers_due`,
-`Timers::next_event`, `Spu2::next_due`) that bounds idle jumps and JIT chains
-rather than an event queue; timers, deferred DMA and SPU2 completions still
-fire from the catch-up tick.
