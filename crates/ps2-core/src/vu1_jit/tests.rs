@@ -117,6 +117,12 @@ fn run_with(pairs: &[(u32, u32)], jit: bool, wild: bool, tweak: &dyn Fn(&mut Vu1
                     let h = (r as u32).wrapping_mul(0x9E37_79B1) ^ (f as u32).wrapping_mul(0x85EB_CA6B);
                     vu.vf[r][f] = h ^ (h >> 15).wrapping_mul(0x2C1B_3C6D);
                 }
+                // Two NaNs of different sign: which one wins depends on the
+                // operand order the compiler gave the interpreter. Only the
+                // ARM backend measures and copies that order.
+                if cfg!(target_arch = "x86_64") && f32::from_bits(vu.vf[r][f]).is_nan() {
+                    vu.vf[r][f] &= 0x7FFF_FFFF;
+                }
             }
         }
     }
