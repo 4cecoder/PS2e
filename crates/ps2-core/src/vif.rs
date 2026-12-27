@@ -162,7 +162,7 @@ impl Vif {
     /// padding bytes are dropped when the last write lands (the stream is
     /// word-aligned per unpack).
     fn unpack_drain(&mut self, vu1: &mut Vu1) {
-        let (mask, row, col) = (self.mask, self.row, self.col);
+        let (mask, mut row, col, stmod) = (self.mask, self.row, self.col, self.stmod);
         let cl = if self.cl == 0 { 256 } else { self.cl };
         let wl = if self.wl == 0 { 256 } else { self.wl };
         let State::Unpack {
@@ -248,7 +248,19 @@ impl Vif {
                     };
                     match code {
                         0 => {
-                            if let Some(v) = elem {
+                            // STMOD only reaches fields that take stream data;
+                            // codes 1-3 leave ROW alone. V4-5 and fill writes
+                            // are separate branches and never add.
+                            if let Some(mut v) = elem {
+                                match stmod {
+                                    1 => v = v.wrapping_add(row[f]),
+                                    2 => {
+                                        v = v.wrapping_add(row[f]);
+                                        row[f] = v;
+                                    }
+                                    3 => row[f] = v,
+                                    _ => {}
+                                }
                                 write_field(&mut vu1.data, f, v);
                             }
                         }
@@ -272,6 +284,8 @@ impl Vif {
         if *writes_left == 0 {
             self.state = State::Cmd;
         }
+        // Difference mode leaves its running sum in ROW for the next UNPACK.
+        self.row = row;
     }
 
     /// Feed one 32-bit word of the VIF1 stream.
@@ -372,11 +386,12 @@ impl Vif {
             0x03 => self.base = imm & 0x3FF,
             0x04 => self.itops = imm & 0x3FF,
             0x05 => {
-                // STMOD: row-addition modes are not implemented yet.
+                // STMOD: 0 = normal, 1 = offset (data + ROW), 2 = difference
+                // (data + ROW, and ROW takes the sum), 3 = ROW takes the data.
                 self.stmod = imm & 3;
-                if self.stmod != 0 && !self.warned_stmod {
+                if self.stmod == 3 && !self.warned_stmod {
                     self.warned_stmod = true;
-                    warn!(target: "ps2_core::vif", mode = self.stmod, "STMOD addition mode ignored (reported once)");
+                    warn!(target: "ps2_core::vif", "STMOD 3 is undocumented; ROW takes the data as in other emulators (reported once)");
                 }
             }
             // MSKPATH3/MARK: accepted so the stream stays in sync.
@@ -661,5 +676,95 @@ mod tests {
         assert!(r.vif.stalled());
         r.vif.clear_stall(&mut r.gs, &mut r.gif, &mut r.vu1);
         assert_eq!(&r.vu1.data[12..16], &0x44u32.to_le_bytes());
+    }
+
+    fn vu_word(r: &Rig, qword: usize, field: usize) -> u32 {
+        let o = qword * 16 + field * 4;
+        u32::from_le_bytes(r.vu1.data[o..o + 4].try_into().unwrap())
+    }
+
+    fn vu_qword(r: &Rig, qword: usize) -> [u32; 4] {
+        [0, 1, 2, 3].map(|f| vu_word(r, qword, f))
+    }
+
+    /// STROW = [10, 20, 30, 40] on a fresh rig.
+    fn rig_with_row() -> Rig {
+        let mut r = Rig::new();
+        r.feed(&[0x3000_0000, 10, 20, 30, 40]);
+        r
+    }
+
+    #[test]
+    fn stmod_offset_adds_row_and_keeps_it() {
+        let mut r = rig_with_row();
+        r.feed(&[0x0500_0001, 0x6C02_0000, 1, 2, 3, 4, 1, 2, 3, 4]);
+        assert_eq!(vu_qword(&r, 0), [11, 22, 33, 44]);
+        assert_eq!(vu_qword(&r, 1), [11, 22, 33, 44]);
+        assert_eq!(r.vif.row, [10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn stmod_difference_accumulates_into_row() {
+        let mut r = rig_with_row();
+        r.feed(&[0x0500_0002, 0x6C02_0000, 1, 1, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(vu_qword(&r, 0), [11, 21, 31, 41]);
+        assert_eq!(vu_qword(&r, 1), [12, 22, 32, 42]);
+        // ROW holds the last result and survives the UNPACK.
+        assert_eq!(r.vif.row, [12, 22, 32, 42]);
+    }
+
+    #[test]
+    fn stmod_addition_only_reaches_unmasked_fields() {
+        let mut r = rig_with_row();
+        // Mask codes for cycle 0: x = row (1), y = col (2), z = protect (3),
+        // w = data (0).
+        r.feed(&[0x2000_0000, 0x0000_0039]);
+        r.feed(&[0x3100_0000, 100, 200, 300, 400]);
+        r.feed(&[0x0500_0002, 0x7C01_0000, 1, 2, 3, 4]);
+        // x is the old ROW untouched, y is COL, z is write-protected,
+        // only w takes data + ROW.
+        assert_eq!(vu_qword(&r, 0), [10, 100, 0, 44]);
+        assert_eq!(r.vif.row, [10, 20, 30, 44]);
+    }
+
+    #[test]
+    fn stmod_addition_applies_to_s_formats() {
+        let mut r = rig_with_row();
+        r.feed(&[0x0500_0001, 0x6001_0000, 5]);
+        assert_eq!(vu_qword(&r, 0), [15, 25, 35, 45]);
+    }
+
+    #[test]
+    fn stmod_does_not_apply_to_v4_5() {
+        let mut r = rig_with_row();
+        r.feed(&[0x0500_0002, 0x6F01_0000, 0x1F]);
+        assert_eq!(vu_word(&r, 0, 0), 0xF8);
+        assert_eq!(r.vif.row, [10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn stmod_does_not_add_to_fill_writes() {
+        let mut r = rig_with_row();
+        // CL=1, WL=2: the second write of each cycle is a fill from ROW.
+        r.feed(&[0x0100_0201, 0x0500_0001, 0x6C02_0000, 1, 2, 3, 4]);
+        assert_eq!(vu_qword(&r, 0), [11, 22, 33, 44]);
+        assert_eq!(vu_qword(&r, 1), [10, 20, 30, 40]);
+        assert_eq!(r.vif.row, [10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn stmod_3_stores_data_in_row() {
+        let mut r = rig_with_row();
+        r.feed(&[0x0500_0003, 0x6C01_0000, 1, 2, 3, 4]);
+        assert_eq!(vu_qword(&r, 0), [1, 2, 3, 4]);
+        assert_eq!(r.vif.row, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn stmod_0_leaves_row_alone() {
+        let mut r = rig_with_row();
+        r.feed(&[0x0500_0000, 0x6C01_0000, 1, 2, 3, 4]);
+        assert_eq!(vu_qword(&r, 0), [1, 2, 3, 4]);
+        assert_eq!(r.vif.row, [10, 20, 30, 40]);
     }
 }

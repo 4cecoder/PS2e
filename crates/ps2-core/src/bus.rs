@@ -4063,13 +4063,14 @@ impl Bus {
                 self.sif.fifo1.pop_front();
                 ch.recv_addr = w0 & 0xFF_FFFF;
                 ch.recv_start = ch.recv_addr;
-                ch.recv_left = w1;
-                ch.recv_pad = (4 - (w1 & 3)) & 3;
+                // The size field is 24 bits; the byte above it is not a count.
+                ch.recv_left = w1 & 0xFF_FFFF;
+                ch.recv_pad = (4 - (ch.recv_left & 3)) & 3;
                 ch.recv_end = w0 & 0xC000_0000 != 0;
                 trace!(
                     target: "ps2_core::bus::sifdma",
                     addr = format_args!("{:#010x}", ch.recv_addr),
-                    words = w1,
+                    words = ch.recv_left,
                     pad = ch.recv_pad,
                     end = ch.recv_end,
                     "IOP SIF1 tag"
@@ -5000,6 +5001,24 @@ mod tests {
         assert_eq!(b.sif.fifo1.len(), 4);
         assert_eq!(b.sif.fifo1[0], 0x1111_1111);
         assert_eq!(b.read32(0x1000_C430), 0x0002_0000);
+    }
+
+    /// The size in an IOP SIF1 tag is 24 bits (ps2tek, IOP DMA "Chain Mode
+    /// Tag Format": bits 32-55); the byte above it is not part of the count.
+    #[test]
+    fn iop_sif1_tag_size_is_24_bits() {
+        let mut b = bus();
+        // Tag {addr 0x1000 | end, size 4 words with junk in bits 24-31}.
+        b.sif.fifo1.extend([0x8000_1000, 0xAB00_0004, 0, 0]);
+        b.sif.fifo1.extend([1, 2, 3, 4]);
+        // A following quadword that is not part of the transfer.
+        b.sif.fifo1.extend([0x55, 0x66, 0x77, 0x88]);
+        b.iop_write32(0x1F80_1538, IOP_CHCR_BUSY);
+        assert_eq!(b.iop_read32(0x1000), 1);
+        assert_eq!(b.iop_read32(0x100C), 4);
+        assert_eq!(b.iop_read32(0x1010), 0);
+        assert_eq!(b.iop_read32(0x1F80_1538) & IOP_CHCR_BUSY, 0);
+        assert_eq!(b.sif.fifo1.len(), 4);
     }
 
     /// A VIF0 DMA transfer that hits an `I`-bit VIFcode raises INTC bit 4

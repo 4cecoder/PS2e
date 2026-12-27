@@ -1,15 +1,23 @@
 //! EE timers (T0-T3): 16-bit counters on BUSCLK (EE clock / 2).
 //!
 //! Counts are computed lazily from the cycle counter instead of ticking —
-//! reads reconstruct the value from (now - base). Compare interrupts are
-//! wired to INTC (cause 9+t, see [`Timers::check_irqs`]); hardware gating
-//! (MODE's GATE/GATS/GATM) and the overflow interrupt are not modeled, so
-//! the overflow flag never sets. MODE's interrupt flags are
+//! reads reconstruct the value from (now - base). Compare (CMPE/EQUF) and
+//! overflow (OVFE/OVFF) interrupts are wired to INTC (cause 9+t, see
+//! [`Timers::check_irqs`]) and are edge-triggered: an interrupt is raised
+//! only when its flag goes from 0 to 1. Hardware gating (MODE's
+//! GATE/GATS/GATM) is not modeled. MODE's interrupt flags are
 //! write-1-to-clear.
 
 use crate::Region;
 use tracing::trace;
 use serde::{Deserialize, Serialize};
+
+const MODE_ZRET: u32 = 1 << 6;
+const MODE_CUE: u32 = 1 << 7;
+const MODE_CMPE: u32 = 1 << 8;
+const MODE_OVFE: u32 = 1 << 9;
+const MODE_EQUF: u32 = 1 << 10;
+const MODE_OVFF: u32 = 1 << 11;
 
 /// BUSCLK runs at half the EE clock.
 const BUSCLK_SHIFT: u64 = 1;
@@ -113,10 +121,6 @@ impl Timers {
         (t, addr & 0x30)
     }
 
-    /// Earliest cycle at which a timer can reach its compare value (the
-    /// only event [`Timers::check_irqs`] reacts to), or `u64::MAX`. A
-    /// check at or after that cycle sees the crossing; earlier checks have
-    /// nothing to find.
     /// Restart every count from where it stands, so a change of clock rate
     /// does not reinterpret the span already elapsed.
     pub fn rebase(&mut self, now: u64, region: Region) {
@@ -126,46 +130,82 @@ impl Timers {
         }
     }
 
+    /// Earliest cycle at which [`Timers::check_irqs`] has something to find,
+    /// or `u64::MAX`: the next compare match or counter wrap that would set
+    /// a flag that is still clear (or, for a compare with ZRET, restart the
+    /// count). A check before that cycle finds nothing.
     pub fn next_event(&self, now: u64, region: Region) -> u64 {
         let mut due = u64::MAX;
         for timer in &self.timers {
-            if timer.mode & (1 << 7) == 0 || timer.mode & (1 << 10) != 0 {
+            if timer.mode & MODE_CUE == 0 {
                 continue;
             }
             let p = timer.cycles_per_tick(region);
-            let ticks = u64::from(timer.comp.wrapping_sub(timer.count(now, region)));
-            // Equal right now: the crossing (if any) is found by this
-            // check; the next one is a full wrap away.
-            let ticks = if ticks == 0 { 0x1_0000 } else { ticks };
+            let cnt = timer.count(now, region);
             let phase = now.saturating_sub(timer.base_cycle) % p;
-            due = due.min(now + ticks * p - phase);
+            if timer.mode & MODE_EQUF == 0 || timer.mode & MODE_ZRET != 0 {
+                let ticks = u64::from(timer.comp.wrapping_sub(cnt));
+                // Equal right now: the crossing (if any) is found by this
+                // check; the next one is a full wrap away.
+                let ticks = if ticks == 0 { 0x1_0000 } else { ticks };
+                due = due.min(now + ticks * p - phase);
+            }
+            if timer.mode & MODE_OVFF == 0 {
+                let ticks = 0x1_0000 - u64::from(cnt);
+                due = due.min(now + ticks * p - phase);
+            }
         }
         due
     }
 
-    /// Edge-detect compare matches since the last call; returns an INTC bit
-    /// mask (bit 9+t per timer). Sets the mode equal-flag as on hardware.
+    /// Find the compare matches and counter wraps since the last call and
+    /// return an INTC bit mask (bit 9+t per timer). Sets EQUF/OVFF as on
+    /// hardware.
+    ///
+    /// The INTC line is edge-triggered: it is raised only when the flag goes
+    /// from 0 to 1 (ps2tek, "EE Timers"). A flag left set by software that
+    /// never acknowledged it therefore blocks the next interrupt of that kind
+    /// until it is cleared with a write-1 to MODE.
     pub fn check_irqs(&mut self, now: u64, region: Region) -> u32 {
         let mut intc = 0;
         for (t, timer) in self.timers.iter_mut().enumerate() {
-            // CUE (bit 7) gates counting. The equal-flag (EQUF, bit 10)
-            // latches: no new compare event until a MODE write with bit 10
-            // rearms it.
-            if timer.mode & (1 << 7) == 0 || timer.mode & (1 << 10) != 0 {
+            // CUE (bit 7) gates counting.
+            if timer.mode & MODE_CUE == 0 {
                 continue;
             }
-            let before = timer.count(timer.last_check, region);
-            let after = timer.count(now, region);
+            let last = timer.last_check;
             timer.last_check = now;
-            let crossed = if before <= after {
-                before < timer.comp && timer.comp <= after
-            } else {
-                // 16-bit wraparound between checks.
-                timer.comp > before || timer.comp <= after
-            };
+            let p = timer.cycles_per_tick(region);
+            let prev_ticks = last.saturating_sub(timer.base_cycle) / p;
+            let curr_ticks = now.saturating_sub(timer.base_cycle) / p;
+            let delta = curr_ticks.saturating_sub(prev_ticks);
+            if delta == 0 {
+                continue;
+            }
+            let before = timer.base.wrapping_add(prev_ticks as u16);
+            let after = timer.base.wrapping_add(curr_ticks as u16);
+
+            // Overflow: the count went from 0xFFFF to 0x0000. The flag latches
+            // like EQUF does; OVFE gates the INTC line.
+            if delta >= 0x1_0000 - u64::from(before) {
+                let was_set = timer.mode & MODE_OVFF != 0;
+                timer.mode |= MODE_OVFF;
+                if timer.mode & MODE_OVFE != 0 && !was_set {
+                    intc |= 1 << (9 + t);
+                }
+            }
+
+            let crossed = delta >= 0x1_0000
+                || if before <= after {
+                    before < timer.comp && timer.comp <= after
+                } else {
+                    // 16-bit wraparound between checks.
+                    timer.comp > before || timer.comp <= after
+                };
             if crossed {
-                timer.mode |= 1 << 10; // equal flag
-                if timer.mode & (1 << 6) != 0 {
+                let was_set = timer.mode & MODE_EQUF != 0;
+                timer.mode |= MODE_EQUF;
+                if timer.mode & MODE_ZRET != 0 {
                     // ZRET: restart counting from zero on compare.
                     timer.base = 0;
                     timer.base_cycle = now;
@@ -176,7 +216,7 @@ impl Timers {
                 // raising INTC on a disabled compare invokes the callback
                 // dispatcher with an empty queue, which jumps through a NULL
                 // handler on the 16-bit wrap ~4.2 s after kernel init.
-                if timer.mode & (1 << 8) != 0 {
+                if timer.mode & MODE_CMPE != 0 && !was_set {
                     intc |= 1 << (9 + t);
                 }
             }
@@ -238,5 +278,84 @@ mod tests {
         assert_eq!(t.check_irqs(past * 2, R), 0);
         t.write(0x1000_1810, 0x583, past * 2);
         assert_eq!(t.check_irqs(past * 3, R), 1 << 12);
+    }
+
+    /// One timer wrap in EE cycles at /1 BUSCLK.
+    const WRAP: u64 = 0x1_0000 * 2;
+
+    #[test]
+    fn overflow_with_ovfe_sets_ovff_and_raises_intc() {
+        let mut t = Timers::new();
+        // T1: CUE + OVFE, BUSCLK/1.
+        t.write(0x1000_0810, 0x280, 0);
+        assert_eq!(t.next_event(0, R), WRAP);
+        assert_eq!(t.check_irqs(WRAP, R), 1 << 10);
+        assert_ne!(t.read(0x1000_0810, WRAP, R) & (1 << 11), 0);
+        assert_eq!(t.check_irqs(WRAP + 1000, R), 0);
+    }
+
+    #[test]
+    fn overflow_is_edge_triggered() {
+        let mut t = Timers::new();
+        t.write(0x1000_0810, 0x280, 0);
+        assert_eq!(t.check_irqs(WRAP, R), 1 << 10);
+        // OVFF never acknowledged: the second wrap raises nothing.
+        assert_eq!(t.check_irqs(WRAP * 2, R), 0);
+        // Nothing left to find while the flag stays set.
+        assert_eq!(t.next_event(WRAP * 2, R), u64::MAX);
+        // Writing 1 to bit 11 clears the flag (and restarts the count).
+        t.write(0x1000_0810, 0x280 | (1 << 11), WRAP * 2);
+        assert_eq!(t.read(0x1000_0810, WRAP * 2, R) & (1 << 11), 0);
+        assert_eq!(t.check_irqs(WRAP * 3, R), 1 << 10);
+    }
+
+    #[test]
+    fn overflow_without_ovfe_latches_flag_only() {
+        let mut t = Timers::new();
+        t.write(0x1000_0810, 0x80, 0);
+        assert_eq!(t.check_irqs(WRAP, R), 0);
+        assert_ne!(t.read(0x1000_0810, WRAP, R) & (1 << 11), 0);
+    }
+
+    #[test]
+    fn stale_equf_blocks_compare_interrupt() {
+        let mut t = Timers::new();
+        t.write(0x1000_1810, 0x583, 0);
+        t.write(0x1000_1820, 100, 0);
+        let past = 200 * R.ee_hblank_div() * 2;
+        assert_eq!(t.check_irqs(past, R), 1 << 12);
+        // MODE rewritten without bit 10 set: the flag stays set, so the
+        // next match is not a 0 -> 1 transition.
+        t.write(0x1000_1810, 0x183, past);
+        assert_ne!(t.read(0x1000_1810, past, R) & (1 << 10), 0);
+        assert_eq!(t.check_irqs(past * 2, R), 0);
+        // Acknowledging with bit 10 re-arms it.
+        t.write(0x1000_1810, 0x583, past * 2);
+        assert_eq!(t.check_irqs(past * 3, R), 1 << 12);
+    }
+
+    #[test]
+    fn overflow_is_found_while_equf_is_set() {
+        let mut t = Timers::new();
+        // CUE + CMPE + OVFE, COMP 10, BUSCLK/1.
+        t.write(0x1000_0810, 0x380, 0);
+        t.write(0x1000_0820, 10, 0);
+        assert_eq!(t.check_irqs(100, R), 1 << 10);
+        // EQUF is set; the wrap is still the next event and still raises.
+        assert_eq!(t.next_event(100, R), WRAP);
+        assert_eq!(t.check_irqs(WRAP, R), 1 << 10);
+    }
+
+    #[test]
+    fn zret_restarts_the_count_even_with_equf_set() {
+        let mut t = Timers::new();
+        // CUE + CMPE + ZRET, COMP 100, BUSCLK/1.
+        t.write(0x1000_0810, 0x1C0, 0);
+        t.write(0x1000_0820, 100, 0);
+        assert_eq!(t.check_irqs(400, R), 1 << 10);
+        // Second match with EQUF still set: no interrupt, count restarts.
+        assert_eq!(t.next_event(400, R), 400 + 200);
+        assert_eq!(t.check_irqs(700, R), 0);
+        assert_eq!(t.read(0x1000_0800, 700, R), 0);
     }
 }

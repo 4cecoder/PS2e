@@ -134,6 +134,33 @@ the BIOS reimplementation project (`PS2BiosRebuild`).
   INTC on a CMPE-clear compare produces a spurious TIM3 exactly at the
   16-bit wrap, 65535 hblanks ≈ 4.2 s after kernel init, which crashes
   the callback dispatcher (below).
+- **Timer interrupts are edge-triggered** (documented): INTC is raised only
+  when EQUF (bit 10) or OVFF (bit 11) goes from 0 to 1. Source: ps2tek,
+  "EE Timers" (psi-rockin.github.io/ps2tek), which also says Harry Potter and
+  the Prisoner of Azkaban depends on it (its handler does not clear the
+  flags). Cross-checked by reading PCSX2 `pcsx2/Counters.cpp`
+  (`_cpuTestTarget`, `_cpuTestOverflow`): the interrupt is raised only if the
+  reached flag is clear. Behaviour confirmed by reading, not copied. So a
+  compare match with EQUF already set raises nothing, and the overflow
+  interrupt (OVFE) follows the same rule. `overflow_is_edge_triggered` and
+  `stale_equf_blocks_compare_interrupt` pin both.
+- **Overflow** (documented for OVFE/OVFF semantics, ps2tek; inferred for the
+  flag latching when OVFE is clear): COUNT going 0xFFFF -> 0 sets OVFF and
+  raises INTC only if OVFE is set. PCSX2 sets the flag only when OVFE is
+  set; we latch it unconditionally, the same way EQUF latches without CMPE,
+  because no source distinguishes the two. Nothing in the BIOS or the games
+  tried so far reads OVFF with OVFE clear.
+- **ZRET** (documented, ps2tek "Clear counter when it reaches compare
+  value"): the count restarts at a compare match whether or not EQUF is
+  already set; only the interrupt is edge-gated. `next_event` therefore keeps
+  waking for the match of a ZRET timer even with EQUF set.
+- **A stale EQUF does not block the kernel's T3** (inferred from the MODE
+  encoding, not observed): the kernel's MODE values 0xC83 and 0x583 have
+  bit 10 set, and a write of 1 to bit 10 clears EQUF and the count, so every
+  reconfiguration rearms the compare. A stale flag can only block software
+  that rewrites MODE without bit 10 (e.g. 0x183). Nightfire
+  (observed, 2026-12) gets through LoadExecPS2 with the edge rule and runs the
+  same for 3600 vblanks with and without the overflow interrupt.
 - The kernel schedules deferred callbacks (SIF handlers, alarms) through
   a byte queue drained by a T3-driven dispatcher (kernel 0x80002650,
   registered in the INTC vector table 0x800153C0 under bit 12). The
@@ -586,3 +613,46 @@ each wait):
   status byte first ([0, major, minor, patch]); answering PCSX2's raw
   4-byte little-endian version stalls the SCPH-50000 boot handshake
   before the OSD even starts.
+
+## VIF UNPACK addition modes (STMOD)
+
+Sources: ps2tek "VIF" (VIFn_MODE: "addition mode used for UNPACK"; STMOD sets
+it from IMMEDIATE bits 0-1) is the only documented source we have read; it
+does not give the arithmetic. The rest below comes from reading PCSX2
+`pcsx2/Vif_Unpack.cpp` (`writeXYZW`, lines 24-58; V4-5, line 97) and
+`pcsx2/x86/Vif_Dynarec.cpp` (`doMaskWrite`, lines 101-139; fill, 376-382),
+and is **inferred** (another emulator, no manual page seen, nothing observed
+in a game yet). The EE User's Manual VIF chapter was not available to us.
+
+- Mode 1 (offset): a field written from the stream gets `data + ROW[field]`
+  (32-bit wrapping, after sign/zero extension). ROW is unchanged.
+- Mode 2 (difference): same sum, and ROW[field] then holds that sum, so the
+  next write in the same UNPACK, and later UNPACKs, add to it. ROW keeps the
+  value after the UNPACK ends.
+- Mode 3: not described by ps2tek. PCSX2 stores the data in ROW[field] and
+  writes the data unchanged. Implemented the same way, inferred, with a
+  one-time warning.
+- Only mask code 0 fields (stream data) are affected. Code 1 writes ROW as
+  it stands, code 2 writes COL, code 3 writes nothing; none of them changes
+  ROW.
+- V4-5 ignores the mode (PCSX2 comment: "V4_5 unpacks do not support the MODE
+  register"). Formats with fewer elements than four (S, V2, V3) take the
+  addition too in PCSX2; ps2e only writes the fields the format supplies, so
+  the unsupplied fields neither add nor update ROW.
+- Fill writes (CL < WL): PCSX2 runs them through the same masked write path,
+  so the mode would apply to their code-0 fields. ps2e's fill model writes
+  ROW itself regardless of the mask, which already differs, and nothing we
+  have shows what hardware does. Left alone: fill writes get no addition
+  (pinned by `stmod_does_not_add_to_fill_writes`, unverified). In mode 2 a
+  fill write after a data write sees the updated ROW.
+- No game or BIOS in PS2e has been observed setting STMOD to 1, 2 or 3.
+
+## IOP SIF1 tag size
+
+- The word count in the tag the EE places before each SIF1 packet is 24 bits
+  wide (documented: ps2tek, IOP DMA "Chain Mode Tag Format", bits 32-55
+  "Size of transfer in words"; the same tag layout as IOP chain DMA). The byte
+  above it is not part of the count, so the receiver masks it
+  (`iop_sif1_tag_size_is_24_bits`). Without the mask a nonzero upper byte
+  turns a few words into a transfer of millions that never ends. No game has
+  been seen to set those bits; the mask costs nothing for well-formed tags.
