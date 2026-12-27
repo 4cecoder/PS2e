@@ -516,7 +516,9 @@ impl ClutPool {
         &self.data[off..off + CLUT_ENTRIES]
     }
 
-    /// Forget every block. Called once the batch referencing them is drawn.
+    /// Forget every block. Only while no primitive refers to one: not in a
+    /// flush that queueing a primitive causes, whose own palette is already
+    /// in a block here.
     fn reset(&mut self) {
         self.used = 0;
         self.keys.fill(u64::MAX);
@@ -991,6 +993,7 @@ impl Gs {
     pub(super) fn flush_batch(&mut self) {
         let (raster, mut host) = self.raster_host();
         raster.flush_batch(&mut host);
+        raster.clut.reset();
     }
 
     pub(super) fn clut_write(&mut self, tex0: u64) {
@@ -1550,7 +1553,7 @@ impl SoftRaster {
                     *h += std::mem::take(n);
                 }
             }
-            self.clut.reset();
+            self.clut.forget_keys();
             self.batch.queued = {
                 let mut v = queued;
                 v.clear();
@@ -1571,7 +1574,7 @@ impl SoftRaster {
             Self::run_prim(&mut p, &item.prim, Rows::all(item.start, item.end));
         }
         self.merge_scratch(host);
-        self.clut.reset();
+        self.clut.forget_keys();
         self.batch.queued = {
             let mut v = queued;
             v.clear();
@@ -1633,6 +1636,7 @@ impl SoftRaster {
             None => {
                 // Out of blocks: drawing the batch frees every one of them.
                 self.flush_batch(host);
+                self.clut.reset();
                 self.clut.alloc(key).expect("a drawn batch frees the pool")
             }
         };

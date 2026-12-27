@@ -1759,6 +1759,49 @@ mod tests {
         assert_eq!(draw(&mut gs, 64), 0xFF0000);
     }
 
+    /// Queueing a primitive can draw the queue first, here because it writes
+    /// the same memory through another buffer width. The primitive's own
+    /// palette must survive that: the next palette may not take its place.
+    #[test]
+    fn a_palette_survives_the_flush_its_own_primitive_causes() {
+        let mut gs = Gs::new();
+        for y in 0..16 {
+            for x in 0..16 {
+                gs.write_psmct32(0, 1, x, y, 0x8000_00FF); // red
+                gs.write_psmct32(4, 1, x, y, 0x8000_FF00); // green
+            }
+        }
+        for y in 0..8 {
+            for x in 0..8 {
+                gs.write_psmt8(64, 1, x, y, 5);
+            }
+        }
+        gs.write_reg(0x1A, 1); // PRMODECONT: use PRIM
+        gs.write_reg(0x4E, 140 | (1 << 24) | (1 << 32)); // ZBUF_1: masked
+        gs.write_reg(0x47, 0x30000); // TEST_1: ZTE, ALWAYS
+        gs.write_reg(0x40, 639 << 16 | 223 << 48); // SCISSOR_1
+        gs.write_reg(0x18, 0); // XYOFFSET_1
+        let sprite = |gs: &mut Gs, prim: u64, x: u64| {
+            gs.write_reg(0x00, prim);
+            gs.write_reg(0x03, 8 | (8 << 16));
+            gs.write_reg(0x05, x * 16);
+            gs.write_reg(0x03, (7 * 16 + 8) | ((7 * 16 + 8) << 16));
+            gs.write_reg(0x05, ((x + 8) * 16) | ((8 * 16) << 16));
+        };
+        // TEX0_1: tbp 64, tbw 1, PSMT8, 8x8, DECAL, PSMCT32, CSM1, CLD=1.
+        let tex0 = 64 | (1 << 14) | (0x13 << 20) | (3 << 26) | (3 << 30) | (1 << 35) | (1 << 61);
+        gs.write_reg(0x4C, 210 | (5 << 16)); // FRAME_1: 6720, fbw 5
+        sprite(&mut gs, 0x006, 0);
+        gs.write_reg(0x4C, 210 | (10 << 16)); // the same base, fbw 10
+        gs.write_reg(0x06, tex0);
+        sprite(&mut gs, 0x116, 16);
+        gs.write_reg(0x06, tex0 | (4 << 37));
+        sprite(&mut gs, 0x116, 32);
+        gs.flush_pending();
+        assert_eq!(gs.read_psmct32(6720, 10, 19, 3) & 0xFF_FFFF, 0x0000FF);
+        assert_eq!(gs.read_psmct32(6720, 10, 35, 3) & 0xFF_FFFF, 0x00FF00);
+    }
+
     /// Full-screen textured sprite copying one 640x224 buffer into another
     /// (Amagami's OP does this to build a refraction source).
     #[test]
