@@ -951,6 +951,9 @@ impl Gs {
             fbp: ((ctx.frame & 0x1FF) * 32) as u32,
             fbw: ((ctx.frame >> 16) & 0x3F) as u32,
             fb24: ((ctx.frame >> 24) & 0x3F) as u32 == PSMCT24,
+            fb16: Some(((ctx.frame >> 24) & 0x3F) as u32).filter(|p| matches!(*p, PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S)),
+            // ZBUF holds the low four bits of the format.
+            z16: Some(((ctx.zbuf >> 24) & 0xF) as u32 | 0x30).filter(|p| matches!(*p, PSMZ16 | PSMZ16S)),
             fbmsk: (ctx.frame >> 32) as u32,
             blend_a: (ctx.alpha & 3) as u8,
             blend_b: ((ctx.alpha >> 2) & 3) as u8,
@@ -1134,7 +1137,7 @@ impl SoftRaster {
         let clut_off = if env.tme && env.tex.clut_bits != 0 { self.refresh_clut(host, &env.tex) } else { 0 };
         let z_touched = env.zte && !(env.ztst == 1 && env.zmsk);
         // Of the row loops only the triangle one knows fog.
-        let loops = env.fbmsk == 0 && !self.generic_only;
+        let loops = env.fbmsk == 0 && env.fb16.is_none() && env.z16.is_none() && !self.generic_only;
         let fast_tri = loops && env.tme && env.tfx == 0;
         let loops = loops && !env.fge;
         let fast = loops && env.tme && env.tfx == 0;
@@ -1352,9 +1355,12 @@ impl SoftRaster {
     /// buffer, `None` where fully masked. Only written buffers can feed
     /// back into a texture.
     fn written_blocks(pipe: &PixelPipe, rows: i32) -> (Option<std::ops::Range<u32>>, Option<std::ops::Range<u32>>) {
-        let target_pages = ((rows.max(0) as u32).div_ceil(32)) * pipe.fbw.max(1);
-        let fb = (pipe.fbmsk != u32::MAX).then(|| pipe.fbp..pipe.fbp + target_pages * 32);
-        let zb = (pipe.zte && !pipe.zmsk).then(|| pipe.zbp..pipe.zbp + target_pages * 32);
+        let blocks = |psm16: Option<u32>| {
+            let page_rows = if psm16.is_some() { 64 } else { 32 };
+            (rows.max(0) as u32).div_ceil(page_rows) * pipe.fbw.max(1) * 32
+        };
+        let fb = (pipe.fbmsk != u32::MAX).then(|| pipe.fbp..pipe.fbp + blocks(pipe.fb16));
+        let zb = (pipe.zte && !pipe.zmsk).then(|| pipe.zbp..pipe.zbp + blocks(pipe.z16));
         (fb, zb)
     }
 
@@ -1371,9 +1377,11 @@ impl SoftRaster {
     fn enqueue(&mut self, host: &mut Host, pipe: PixelPipe, prim: Prim, start: i32, end: i32, px: i64, tex_v: Option<(f32, f32)>) -> bool {
         let tex = Self::tex_blocks(&pipe, tex_v);
         let (fb, zb) = Self::written_blocks(&pipe, end);
-        let targets = [(&fb, pipe.fbp), (&zb, pipe.zbp)];
-        if targets.iter().any(|(w, base)| {
-            w.as_ref().is_some_and(|w| self.batch.aliases(w, *base, pipe.fbw))
+        // The same base in a 16-bit format is a different row mapping.
+        let width = |psm16: Option<u32>| pipe.fbw | psm16.unwrap_or(0) << 8;
+        let targets = [(&fb, pipe.fbp, width(pipe.fb16)), (&zb, pipe.zbp, width(pipe.z16))];
+        if targets.iter().any(|(w, base, width)| {
+            w.as_ref().is_some_and(|w| self.batch.aliases(w, *base, *width))
         }) {
             self.flush_batch(host);
         }
@@ -1398,15 +1406,15 @@ impl SoftRaster {
                 return false;
             }
         }
-        if targets.iter().any(|(w, _)| w.as_ref().is_some_and(|w| self.batch.before_read(w))) {
+        if targets.iter().any(|(w, ..)| w.as_ref().is_some_and(|w| self.batch.before_read(w))) {
             self.flush_batch(host);
         }
         if let Some(t) = tex {
             self.batch.note_read(t);
         }
-        for (r, base) in [(fb, pipe.fbp), (zb, pipe.zbp)] {
+        for (r, base, width) in [(fb, pipe.fbp, width(pipe.fb16)), (zb, pipe.zbp, width(pipe.z16))] {
             if let Some(r) = r {
-                self.batch.note_write(r, base, pipe.fbw);
+                self.batch.note_write(r, base, width);
             }
         }
         self.batch.px += px;
@@ -1461,15 +1469,27 @@ impl SoftRaster {
             for x in x0.max(0)..=x1 {
                 let (x, y) = (x as u32, y as u32);
                 if pipe.fbmsk != u32::MAX {
-                    let v = host.canvas.read_psmct32(pipe.fbp, pipe.fbw, x, y);
-                    for d in 0..4u32 {
-                        ov.write_psmct32(pipe.fbp * 4, pipe.fbw * 2, 2 * x + (d & 1), 2 * y + (d >> 1), v);
+                    let copy = |v: u32, write: &dyn Fn(u32, u32, u32)| {
+                        for d in 0..4u32 {
+                            write(2 * x + (d & 1), 2 * y + (d >> 1), v);
+                        }
+                    };
+                    let (bp, bw) = (pipe.fbp, pipe.fbw);
+                    match pipe.fb16 {
+                        Some(p) => copy(host.canvas.read_psmct16(bp, bw, x, y, p) as u32, &|x, y, v| {
+                            ov.write_psmct16(bp * 4, bw * 2, x, y, p, v as u16)
+                        }),
+                        None => copy(host.canvas.read_psmct32(bp, bw, x, y), &|x, y, v| ov.write_psmct32(bp * 4, bw * 2, x, y, v)),
                     }
                 }
                 if write_z {
-                    let z = host.canvas.read_psmz32(pipe.zbp, pipe.fbw, x, y);
+                    let (bp, bw) = (pipe.zbp, pipe.fbw);
                     for d in 0..4u32 {
-                        ov.write_psmz32(pipe.zbp * 4, pipe.fbw * 2, 2 * x + (d & 1), 2 * y + (d >> 1), z);
+                        let (x2, y2) = (2 * x + (d & 1), 2 * y + (d >> 1));
+                        match pipe.z16 {
+                            Some(p) => ov.write_psmct16(bp * 4, bw * 2, x2, y2, p, host.canvas.read_psmct16(bp, bw, x, y, p)),
+                            None => ov.write_psmz32(bp * 4, bw * 2, x2, y2, host.canvas.read_psmz32(bp, bw, x, y)),
+                        }
                     }
                 }
             }
@@ -2736,12 +2756,16 @@ impl Painter<'_> {
 
         // Depth test (linear z buffer, PSMZ32-style storage).
         let zmask = pipe.zmask;
-        let z_off = (row.z_base + layout::col_off32(y, x, true)) & self.canvas.mask();
-        let fb_off = (row.fb_base + layout::col_off32(y, x, false)) & self.canvas.mask();
+        let col = |psm16: Option<u32>, z: bool| match psm16 {
+            Some(p) => layout::col_off16(y, x, p & 8 != 0, p & 0x30 != 0),
+            None => layout::col_off32(y, x, z),
+        };
+        let z_off = (row.z_base + col(pipe.z16, true)) & self.canvas.mask();
+        let fb_off = (row.fb_base + col(pipe.fb16, false)) & self.canvas.mask();
         // ZTST ALWAYS with the Z write masked touches nothing: skip the Z
         // read (every in-game sprite of Amagami draws that way).
         if pipe.zte && !(pipe.ztst == 1 && pipe.zmsk) {
-            let zcur = self.canvas.rd32(z_off);
+            let zcur = if pipe.z16.is_some() { self.canvas.rd16(z_off) as u32 } else { self.canvas.rd32(z_off) };
             let z = frag.z & zmask;
             let pass = match pipe.ztst {
                 0 => false,
@@ -2753,7 +2777,11 @@ impl Painter<'_> {
                 return;
             }
             if !pipe.zmsk && write_z {
-                self.canvas.wr32(z_off, (zcur & !zmask) | z);
+                if pipe.z16.is_some() {
+                    self.canvas.wr16(z_off, z as u16);
+                } else {
+                    self.canvas.wr32(z_off, (zcur & !zmask) | z);
+                }
             }
         }
         if !write_fb {
@@ -2762,7 +2790,11 @@ impl Painter<'_> {
 
         // Destination pixel, only when something depends on it.
         let dst = if pipe.abe || pipe.fbmsk != 0 || pipe.fb24 || keep_dst_alpha {
-            self.canvas.rd32(fb_off)
+            match pipe.fb16 {
+                // The alpha bit reads as 0x80.
+                Some(_) => expand16(self.canvas.rd16(fb_off), 0x80 << 32),
+                None => self.canvas.rd32(fb_off),
+            }
         } else {
             0
         };
@@ -2807,7 +2839,10 @@ impl Painter<'_> {
         if pipe.fb24 {
             merged = (merged & 0xFF_FFFF) | (dst & 0xFF00_0000);
         }
-        self.canvas.wr32(fb_off, merged);
+        match pipe.fb16 {
+            Some(_) => self.canvas.wr16(fb_off, pack16(merged)),
+            None => self.canvas.wr32(fb_off, merged),
+        }
     }
 
     /// Texture sample as RGBA8 (nearest or bilinear per TEX1 MMAG).
@@ -2966,8 +3001,14 @@ impl Row {
     fn new(pipe: &PixelPipe, y: u32) -> Self {
         Self {
             y,
-            fb_base: layout::row_base32(pipe.fbp, pipe.fbw, y, false),
-            z_base: layout::row_base32(pipe.zbp, pipe.fbw, y, true),
+            fb_base: match pipe.fb16 {
+                Some(_) => layout::row_base16(pipe.fbp, pipe.fbw, y),
+                None => layout::row_base32(pipe.fbp, pipe.fbw, y, false),
+            },
+            z_base: match pipe.z16 {
+                Some(_) => layout::row_base16(pipe.zbp, pipe.fbw, y),
+                None => layout::row_base32(pipe.zbp, pipe.fbw, y, true),
+            },
         }
     }
 }
@@ -3338,6 +3379,10 @@ struct DrawEnv {
     fbp: u32,
     fbw: u32,
     fb24: bool,
+    /// The format of a 16-bit frame or Z buffer, `None` for a 32-bit one.
+    /// Only the per-pixel path draws to them.
+    fb16: Option<u32>,
+    z16: Option<u32>,
     fbmsk: u32,
     /// ALPHA register selectors (0 = source, 1 = destination, 2 = zero /
     /// FIX for `blend_c`) and the FIX value.
@@ -3697,6 +3742,12 @@ fn wrap(c: i32, mode: u64, size: i32, min: i32, max: i32) -> i32 {
         2 => c.clamp(min, max.max(min)),
         _ => (c & min) | max,
     }
+}
+
+/// RGBA8 -> a 16-bit frame's RGB5A1. Dithering (DTHE) is not modelled.
+#[inline]
+fn pack16(c: u32) -> u16 {
+    ((c >> 3 & 0x1F) | (c >> 11 & 0x1F) << 5 | (c >> 19 & 0x1F) << 10 | (c >> 31) << 15) as u16
 }
 
 /// 16-bit -> 32-bit expansion using TEXA.

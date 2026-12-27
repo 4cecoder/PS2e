@@ -30,6 +30,7 @@ who port or decompile PS2 games. Take anything here that is useful.
 | [VU branch after a run of writes](#8-vu-branch-after-a-run-of-writes) | Yes | Observed | Kept |
 | [VU constant and divide timing](#9-vu-constant-and-divide-timing) | Yes | Observed | Kept |
 | [Faster software drawing](#10-faster-software-drawing) | Yes, same pixels | Tests | Kept |
+| [16-bit frames and Z buffers](#11-16-bit-frames-and-z-buffers) | Yes | Documented | Kept |
 | Timer interrupt on every match | Yes | Contradicted | **Dropped** |
 | EE access to `0x1D000000` | Yes | One write seen | **Not included** |
 | Tests, hooks and docs | No | | Kept |
@@ -124,6 +125,15 @@ who port or decompile PS2 games. Take anything here that is useful.
 - **Test:** `cargo test -p ps2-core gs::`
 - **Limits:** still far from full speed in 3D scenes. Drawing on the GPU is the
   next step.
+
+### 11. 16-bit frames and Z buffers
+
+- **What:** drawing to a `PSMCT16`, `PSMCT16S`, `PSMZ16` or `PSMZ16S` buffer
+  uses 16-bit pixels at 16-bit addresses.
+- **Why:** they were drawn as 32-bit. 007 Nightfire copies each finished frame
+  to a 16-bit buffer, so its 3D scenes were coloured noise.
+- **Test:** `cargo test -p ps2-core sixteen_bit`
+- **Limits:** no dithering, and only the per-pixel path draws them.
 
 ## Answers to the review of pull request 1
 

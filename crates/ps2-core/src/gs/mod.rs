@@ -2262,6 +2262,41 @@ mod tests {
         }
     }
 
+    /// A frame and a Z buffer of either 16-bit format take 16-bit pixels at
+    /// 16-bit addresses, and blending reads them back.
+    #[test]
+    fn sixteen_bit_frames_and_z_buffers_are_drawn_as_such() {
+        for (fpsm, zpsm) in [(PSMCT16, PSMZ16), (PSMCT16S, PSMZ16S)] {
+            let mut gs = Gs::new();
+            gs.write_reg(0x1A, 1); // PRMODECONT: use PRIM
+            gs.write_reg(0x4C, (2 << 16) | ((fpsm as u64) << 24)); // FRAME_1: bp 0, fbw 2
+            gs.write_reg(0x4E, 10 | (((zpsm & 0xF) as u64) << 24)); // ZBUF_1: zbp 10, writes on
+            gs.write_reg(0x40, (127u64 << 16) | (127u64 << 48)); // SCISSOR_1
+            gs.write_reg(0x18, 0);
+            gs.write_reg(0x47, (1 << 16) | (2 << 17)); // TEST_1: ZTE, GEQUAL
+            let sprite = |gs: &mut Gs, attrs: u64, rgba: u64, z: u64| {
+                gs.write_reg(0x00, 6 | attrs);
+                gs.write_reg(0x01, rgba);
+                gs.write_reg(0x05, z << 32);
+                gs.write_reg(0x05, (100 * 16) | (100 * 16) << 16 | z << 32);
+            };
+            sprite(&mut gs, 0, 0x80_40_80_F8, 0x1234);
+            sprite(&mut gs, 0, 0x80_FF_FF_FF, 0x1233); // behind
+            gs.flush_pending();
+            let first = 31 | (16 << 5) | (8 << 10) | 0x8000;
+            for (x, y) in [(0, 0), (99, 99), (63, 70), (64, 5)] {
+                assert_eq!(gs.canvas.read_psmct16(0, 2, x, y, fpsm), first, "frame {fpsm:#x} at {x},{y}");
+                assert_eq!(gs.canvas.read_psmct16(320, 2, x, y, zpsm), 0x1234, "z {zpsm:#x} at {x},{y}");
+            }
+            assert_eq!(gs.canvas.read_psmct16(0, 2, 100, 0, fpsm), 0, "past the sprite");
+            // (Cs - Cd) * FIX + Cd at one half, alpha bit cleared.
+            gs.write_reg(0x42, 0x64 | (0x40 << 32));
+            sprite(&mut gs, 1 << 6, 0, 0x1234);
+            gs.flush_pending();
+            assert_eq!(gs.canvas.read_psmct16(0, 2, 7, 9, fpsm), 15 | (8 << 5) | (4 << 10));
+        }
+    }
+
     /// A failing alpha test on an untextured sprite (the constant-colour
     /// row loop) still updates what AFAIL names: nothing, the frame, Z, or
     /// the frame's RGB.
