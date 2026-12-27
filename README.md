@@ -46,8 +46,8 @@ The build makes two programs in `target/release/`:
 
 ## Know before you start
 
-- The recompilers are x86-64 only. On ARM, including Apple silicon, PS2e
-  interprets all three processors and is slower.
+- PS2e recompiles all three processors on x86-64 and on 64-bit ARM, including
+  Apple silicon.
 - Some hardware is incomplete. See [Limitations](docs/LIMITATIONS.md).
 - Ready-made builds are on the
   [original project's releases page](https://github.com/yuias/PS2e/releases).

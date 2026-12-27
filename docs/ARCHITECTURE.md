@@ -13,7 +13,7 @@ reimplementation project (`PS2BiosRebuild`).
 - `ps2-app` is the program around it: the window, headless mode and the
   `ps2ctl` control port.
 - `ps2-debug` lets LLDB and GDB attach.
-- The interpreters define correct behaviour. The x86-64 recompilers must match
+- The interpreters define correct behaviour. The recompilers must match
   them.
 - The EE and IOP advance together in small steps, so every run can be
   repeated exactly.
@@ -71,7 +71,7 @@ ps2-core/src/
 │   ├── cop0.rs   # Status/Cause/EPC, exceptions, ERET, interrupt gating
 │   ├── fpu.rs    # COP1 (non-IEEE single-precision; host f32 approximation for now)
 │   ├── issue.rs  # Dual-issue cost model, shared by the interpreter and the JIT
-│   └── jit/      # x86-64 recompiler: block cache (mod.rs), emitter (emit.rs), bus helpers
+│   └── jit/      # recompiler: block cache (mod.rs), emit_x64.rs, emit_a64.rs, bus helpers
 ├── iop/
 │   ├── mod.rs    # R3000A interpreter (load delay slots, PS1-style COP0)
 │   └── jit/      # IOP recompiler: short directly-linked blocks, ending at any non-RAM access
@@ -102,9 +102,12 @@ fire from the catch-up tick.
 
 ### CPU execution
 
-**Choice:** Interpreters (`match`-based) as the reference; x86-64 recompilers
+**Choice:** Interpreters (`match`-based) as the reference; recompilers
 for the EE (`ee/jit/`), the IOP (`iop/jit/`) and VU1 (`vu1_jit/`) behind the
-`jit` feature, sharing one RWX arena (`jit_arena.rs`, dynasm)
+`jit` feature. Each has a shared block cache (`mod.rs`) and one emitter per
+host: `emit_x64.rs` and `emit_a64.rs`. All write code through
+`jit_arena.rs`, which also handles Apple silicon's write protection. `build.rs`
+lists the hosts each recompiler supports
 
 **Why:** The interpreters stay authoritative and wasm-safe. The EE recompiler
 translates blocks that keep registers in the `Cpu` struct, calls back into the
@@ -288,7 +291,7 @@ handshakes are refused.
    bwdif, composited at vblank on the GS thread; FIELD=1 is the top
    field, with a swap option), internal 2x rendering, a PAL/NTSC
    pre-boot region, and audio rate control that slows playback instead
-   of starving when the machine lags. Speed: x86-64 recompilers for the
+   of starving when the machine lags. Speed: recompilers for the
    EE (block linking, chains run to the next due event), the IOP and
    VU1; GS on a worker thread with the queue run across a rayon pool in
    two-row bands, which is what makes the small-triangle rushes

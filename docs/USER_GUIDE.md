@@ -103,8 +103,8 @@ additions.
 
 The [releases page](https://github.com/yuias/PS2e/releases) has a `.zip` for
 Windows (x86-64) and a `.dmg` for macOS 14.2 or later (Apple silicon), each
-holding `ps2e`, `ps2ctl` and this documentation. The recompilers are x86-64
-only, so the macOS build interprets all three processors and is slower.
+holding `ps2e`, `ps2ctl` and this documentation. Those builds do not have this
+fork's ARM recompilers, so on a Mac build the fork from source.
 
 The macOS binaries are not notarized, so macOS refuses to open them at first.
 Copy them out of the disk image and clear the quarantine flag:

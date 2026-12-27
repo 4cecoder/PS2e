@@ -25,6 +25,9 @@ who port or decompile PS2 games. Take anything here that is useful.
 | [Timer overflow interrupt](#3-timer-overflow-interrupt) | Yes | Documented | Kept |
 | [24-bit SIF1 tag size](#4-24-bit-sif1-tag-size) | Yes | Documented | Kept |
 | [VIF row-offset modes](#5-vif-row-offset-modes-stmod) | Yes | Inferred | Kept, needs a hardware check |
+| [ARM recompilers](#6-arm-recompilers) | Yes | Tests | Kept |
+| [Timer flags need their interrupt enabled](#7-timer-flags-need-their-interrupt-enabled) | Yes | Observed | Kept |
+| [VU branch after a run of writes](#8-vu-branch-after-a-run-of-writes) | Yes | Observed | Kept |
 | Timer interrupt on every match | Yes | Contradicted | **Dropped** |
 | EE access to `0x1D000000` | Yes | One write seen | **Not included** |
 | Tests, hooks and docs | No | | Kept |
@@ -57,8 +60,7 @@ who port or decompile PS2 games. Take anything here that is useful.
 - **What:** a timer overflow raises an interrupt when its flag goes from 0
   to 1. Compare already worked this way.
 - **Evidence:** documented in ps2tek.
-- **Inferred part:** the overflow flag is set even when its interrupt is off.
-  PCSX2 does not do this, and no reference settles it.
+- **See also:** change 7, which settles when the flag is set.
 - **Test:** `cargo test -p ps2-core timers`
 
 ### 4. 24-bit SIF1 tag size
@@ -74,6 +76,29 @@ who port or decompile PS2 games. Take anything here that is useful.
   is inferred from reading PCSX2. No code was copied.
 - **Not known:** what hardware does on fill writes. We add nothing there.
 - **Test:** `cargo test -p ps2-core stmod`
+
+### 6. ARM recompilers
+
+- **What:** the EE, IOP and VU1 recompilers also run on 64-bit ARM.
+- **Why:** Apple silicon had only the interpreters, too slow for games.
+- **How:** the block caches are shared. The x86-64 code moved to `emit_x64.rs`
+  and `emit_a64.rs` is new.
+- **Test:** `cargo test -p ps2-core --features jit,threads`
+
+### 7. Timer flags need their interrupt enabled
+
+- **What:** a timer sets its compare or overflow flag only while that interrupt
+  is enabled.
+- **Evidence:** observed. 007 Nightfire waited forever at LOADING before this.
+- **Test:** `cargo test -p ps2-core timers`
+
+### 8. VU branch after a run of writes
+
+- **What:** a VU branch sees an integer register as it was before the whole run
+  of writes in front of it, not only the last one.
+- **Evidence:** observed. In Ed, Edd n Eddy a vertex loop never ended, so the
+  first level was a black screen. See the [hardware notes](hw-notes.md).
+- **Test:** `cargo test -p ps2-core --features jit vu1_jit`
 
 ## Answers to the review of pull request 1
 

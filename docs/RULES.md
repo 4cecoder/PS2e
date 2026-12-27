@@ -56,10 +56,11 @@ same cycle.
 ## Rule 4: Interpreter and recompiler agree
 
 A change to a processor shall give the same result in the interpreter and in
-the x86-64 recompiler. The interpreter is the reference.
+every recompiler (x86-64 and 64-bit ARM). The interpreter is the reference.
 
-**Why:** ARM computers use only the interpreter. A difference would make bugs
-depend on the machine.
+**Why:** a difference would make bugs depend on the machine. The random-program
+tests (`ee_jit_diff`, `iop_jit_random`, `vu1_jit`) compare the two and need no
+BIOS.
 
 ## Rule 5: Tools only observe
 
