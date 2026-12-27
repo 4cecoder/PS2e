@@ -199,6 +199,15 @@ pub fn pair(ops: &mut Ops, pc: u16, upper: u32, lower: u32, hz: Hazard) {
         imm32(ops, 10, r);
         stb(ops, 10, vi_hazard_reg_off());
     }
+    if let Some(r) = hz.set_unless_running {
+        ldb(ops, 10, vi_hazard_reg_off());
+        a64!(ops ; cmp w10, r ; b.eq >running);
+        ldh(ops, 9, vi_off(r));
+        sth(ops, 9, vi_hazard_val_off());
+        imm32(ops, 10, r);
+        stb(ops, 10, vi_hazard_reg_off());
+        a64!(ops ; running:);
+    }
     if !ibit && lower_reads_flags(lower) {
         flag_load(ops);
     }

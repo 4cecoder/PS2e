@@ -68,6 +68,16 @@ pub fn pair(ops: &mut Ops, pc: u16, upper: u32, lower: u32, hz: Hazard) {
             ; mov BYTE [rbx + vi_hazard_reg_off()], r as i8
         );
     }
+    if let Some(r) = hz.set_unless_running {
+        dynasm!(ops ; .arch x64
+            ; cmp BYTE [rbx + vi_hazard_reg_off()], r as i8
+            ; je >running
+            ; movzx eax, WORD [rbx + vi_off(r)]
+            ; mov WORD [rbx + vi_hazard_val_off()], ax
+            ; mov BYTE [rbx + vi_hazard_reg_off()], r as i8
+            ; running:
+        );
+    }
     if !ibit && lower_reads_flags(lower) {
         flag_load(ops);
     }

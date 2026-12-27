@@ -120,6 +120,21 @@ the BIOS reimplementation project (`PS2BiosRebuild`).
 - IOP DMA completions report through DICR2 (enable bits 16+, flag bits
   24+ for channels 7-13) and I_STAT bit 3.
 
+## VU integer branch hazard
+
+- **A branch sees a VI register as it was before the pair in front of it wrote
+  it. When several pairs in a row wrote it, it sees the value from before the
+  first of them.** Loads and flag readers are exempt.
+  The single write was already known. The run of writes is confirmed by a game:
+  Ed, Edd n Eddy steps its vertex counter with `SQI` and then `IADDIU`, and
+  branches on it in the next pair. The end value it compares with can only be
+  met by the value from before the `SQI`. With any other reading the loop never
+  ends, which showed as a black screen and about 10 s per frame at the first
+  yard. PCSX2's VU interpreter keeps the oldest value in the same way
+  (from memory, not re-checked).
+  Tests: `a_branch_after_several_writes_sees_the_value_from_before_the_first`
+  and `random_integer_writes_and_branches_agree`.
+
 ## EE timers (learned during OSDSYS bring-up)
 
 - Tn_MODE: bits 0-1 CLKS, bit 7 CUE (count enable), bit 8 CMPE (compare

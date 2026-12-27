@@ -221,6 +221,9 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
     // What the previously emitted pair's lower wrote, for the branch
     // hazard; `None` at the block's first pair, which checks at run time.
     let mut prev_dest: Option<u32> = None;
+    // The hazard record holds the value from before the current run of
+    // writes to `prev_dest`.
+    let mut recorded = false;
     let dest_of = |lower: u32, upper: u32| {
         if upper & (1 << 31) != 0 { None } else { shared::lower_vi_dest(lower) }
     };
@@ -233,18 +236,25 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
 
         if !ebit && !branchy {
             // Copy the old value aside when the pair after this one
-            // branches on what this one writes.
+            // branches on what this one writes, or writes it again.
             let dest = dest_of(lower, upper);
             let (nl, nu) = fetch(vu, (cur + 1) & mask);
             let next_reads = if nu & (1 << 31) != 0 { [None, None] } else { shared::branch_vi_reads(nl) };
-            let set = dest.filter(|d| next_reads.contains(&Some(*d)));
-            let hz = shared::Hazard { set, clear_before: first, ..Default::default() };
+            let needed = dest.filter(|d| next_reads.contains(&Some(*d)) || dest_of(nl, nu) == Some(*d));
+            let continues = recorded && dest == prev_dest;
+            let hz = shared::Hazard {
+                set: needed.filter(|_| !first && !continues),
+                set_unless_running: needed.filter(|_| first),
+                clear_before: needed.is_none() && (first || recorded),
+                ..Default::default()
+            };
             emit::pair(&mut ops, cur, upper, lower, hz);
             prev_dest = dest;
+            recorded = needed.is_some();
             n += 1;
             cur = (cur + 1) & mask;
             if n >= MAX_PAIRS {
-                emit::exit_hazard(&mut ops, set.is_some());
+                emit::exit_hazard(&mut ops, recorded);
                 emit::exit(&mut ops, mask, cur, false, 0);
                 break;
             }
@@ -260,7 +270,10 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
         let d = (cur + 1) & mask;
         let (dl, du) = fetch(vu, d);
         let d_ibit = du & (1 << 31) != 0;
-        if !ebit && (du & (1 << 30) != 0 || (!d_ibit && shared::is_branch(dl))) {
+        // A link register the delay pair writes again is a run of writes
+        // across the terminator: also left to the interpreter.
+        let relinked = branchy && dest_of(lower, upper).is_some() && dest_of(lower, upper) == dest_of(dl, du);
+        if !ebit && (relinked || du & (1 << 30) != 0 || (!d_ibit && shared::is_branch(dl))) {
             // The interpreter takes over from `cur`. Its end-of-pair shift
             // would promote whatever an earlier fallback recorded, so
             // clear that; the hazard record itself may be this pair's.
@@ -271,11 +284,12 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
 
         let reads = if branchy { shared::branch_vi_reads(lower) } else { [None, None] };
         let reading = reads.iter().any(Option::is_some);
+        let read = prev_dest.filter(|d| reads.contains(&Some(*d)));
         let hz = shared::Hazard {
-            set: None,
-            read: prev_dest.filter(|d| reads.contains(&Some(*d))),
+            read,
             dynamic: first && reading,
-            clear_before: first && !reading,
+            clear_before: (first && !reading) || (recorded && read.is_none()),
+            ..Default::default()
         };
         emit::pair(&mut ops, cur, upper, lower, hz);
         // The delay pair's write is what the next block's first pair may

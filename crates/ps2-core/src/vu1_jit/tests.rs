@@ -556,6 +556,73 @@ fn a_branch_reads_the_register_as_it_was_before_the_previous_pair_wrote_it() {
     assert!(!hazard_program(isubiu, ibgez), "IBGEZ saw the new value");
 }
 
+/// Run `body` on both cores with vi01 = 7 and vi02 = 14, then
+/// `IBEQ vi01, target`; returns whether the branch was taken.
+fn taken_after(body: &[u32], target: u32) -> bool {
+    let mut pairs = vec![(NOP_UPPER, (0x08 << 25) | (9 << 16) | target)]; // vi09 = target
+    pairs.extend(body.iter().map(|l| (NOP_UPPER, *l)));
+    pairs.extend([
+        (NOP_UPPER, (0x28 << 25) | (1 << 16) | (9 << 11) | 2),
+        (NOP_UPPER, NOP_LOWER), // delay pair
+        (mark(), NOP_LOWER),    // fall-through only
+        END,
+        END,
+    ]);
+    let a = run(&pairs, false);
+    assert_eq!(a, run(&pairs, true));
+    !marked(&a)
+}
+
+/// Ed, Edd n Eddy ends its vertex loop this way: SQI and IADDIU both step
+/// the counter, and the branch right after them compares the value from
+/// before the first of the two. Seeing any other value, it never ends.
+#[test]
+fn a_branch_after_several_writes_sees_the_value_from_before_the_first() {
+    let inc = (0x08 << 25) | (1 << 16) | (1 << 11) | 1; // vi01 += 1
+    let sqi = 0x8000_0000 | (0xF << 21) | (1 << 16) | (5 << 11) | (0xD << 6) | 0x3D; // SQI vf05, (vi01++)
+    assert!(taken_after(&[inc], 7));
+    assert!(taken_after(&[sqi, inc], 7));
+    assert!(taken_after(&[inc, inc, inc], 7));
+    // A pair that leaves vi01 alone ends the run of writes.
+    assert!(taken_after(&[inc, NOP_LOWER, inc], 8));
+    let other = (0x08 << 25) | (3 << 16) | 1; // vi03 = 1
+    assert!(taken_after(&[inc, other, inc, inc], 8));
+    assert!(taken_after(&[inc, inc, other], 9));
+}
+
+/// Random writers and branches on three registers, so that runs of writes
+/// start, break, cross block boundaries and meet BAL and JR links.
+#[test]
+fn random_integer_writes_and_branches_agree() {
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = |n: u32| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s >> 33) as u32 % n
+    };
+    for _ in 0..4000 {
+        let mut pairs = Vec::new();
+        for _ in 0..40 {
+            let (a, b) = (1 + below(3), 1 + below(3));
+            pairs.push((
+                NOP_UPPER,
+                match below(10) {
+                    0..=3 => (0x08 << 25) | (a << 16) | (a << 11) | below(3), // IADDIU
+                    4 => 0x8000_0000 | (0xF << 21) | (a << 16) | (5 << 11) | (0xD << 6) | 0x3D, // SQI
+                    5 => 0x8000_0000 | (a << 16) | (2 << 11) | (0xF << 6) | 0x3C, // MTIR
+                    6 => (0x28 << 25) | (a << 16) | (b << 11) | (1 + below(4)), // IBEQ forward
+                    7 => (0x29 << 25) | (a << 16) | (b << 11) | (1 + below(4)), // IBNE forward
+                    8 => (0x21 << 25) | (a << 16) | (1 + below(4)), // BAL forward
+                    _ => NOP_LOWER,
+                },
+            ));
+        }
+        pairs.extend([END; 8]);
+        same(&pairs, run(&pairs, false), run(&pairs, true));
+    }
+}
+
 #[test]
 fn the_hazard_crosses_a_block_boundary_through_the_delay_pair() {
     // B over one pair; the delay pair writes vi03 = 0 (was 21); the target

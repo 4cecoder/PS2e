@@ -82,7 +82,8 @@ pub struct Vu1 {
     pub(crate) jit_target: u32,
     /// The integer branch hazard: a branch reads a VI register the lower
     /// instruction immediately before it wrote as it was *before* that
-    /// write. Loads (ILW, ILWR) and the flag readers are exempt: a branch
+    /// write, and when several pairs in a row wrote it, as it was before the
+    /// first of them. Loads (ILW, ILWR) and the flag readers are exempt: a branch
     /// straight after those sees what they wrote. `vi_written_*` is what this pair's lower wrote (register and
     /// the value it replaced, register 0 for none); at the end of the pair
     /// it becomes `vi_hazard_*`, which the next pair's branch consults.
@@ -341,7 +342,8 @@ impl Vu1 {
         let r = r & 0xF;
         if r != 0 {
             self.vi_written_reg = r as u8;
-            self.vi_written_val = self.vi[r];
+            // A run of writes keeps the value from before its first one.
+            self.vi_written_val = self.vi_for_branch(r);
             self.vi[r] = v;
         }
     }

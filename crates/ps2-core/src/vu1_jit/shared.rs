@@ -150,15 +150,19 @@ pub fn branch_vi_reads(lower: u32) -> [Option<u32>; 2] {
 }
 
 /// How a pair takes part in the integer branch hazard (see the fields on
-/// [`Vu1`]). The translator decides statically: a pair whose lower writes
-/// the register the next lower branches on copies the old value aside
-/// (`set`); the branch then reads that copy (`read`). A block's first pair
-/// cannot know what ran before it, so its branch checks at run time
-/// (`dynamic`) against what the previous block's exit left; a first pair
-/// that is not a branch clears that instead (`clear_before`).
+/// [`Vu1`]). The translator decides statically. A pair whose lower writes
+/// the register that the next lower branches on, or writes again, copies
+/// the old value aside (`set`). Further writes in the same run leave that
+/// copy alone, and the branch reads it (`read`).
+///
+/// A block's first pair cannot know what ran before it, so it checks at run
+/// time against what the previous block's exit left: a branch with
+/// `dynamic`, a write with `set_unless_running`. A pair that does not
+/// continue the run drops the copy (`clear_before`).
 #[derive(Clone, Copy, Default)]
 pub struct Hazard {
     pub set: Option<u32>,
+    pub set_unless_running: Option<u32>,
     pub read: Option<u32>,
     pub dynamic: bool,
     pub clear_before: bool,
