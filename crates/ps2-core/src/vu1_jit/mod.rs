@@ -43,9 +43,11 @@ const ST_BAIL: u32 = 1 << 30;
 /// dropped and it starts over. Micro memory is 16 KB and a generation of it
 /// compiles to a few hundred KB, so this is roomy — it is committed up
 /// front, hence not the EE's 64.
-const ARENA_BYTES: usize = 2 << 20;
+const ARENA_BYTES: usize = 1 << 20;
 /// Images kept translated at once. Ace Combat 5's mission alternates seven.
-const IMAGES: usize = 8;
+/// The Mis-Edventures loads its programs piece by piece, and every mixture
+/// of old and new pieces that runs counts as an image: over eight a frame.
+const IMAGES: usize = 48;
 /// Micro memory holds this many instruction pairs.
 const PC_SLOTS: usize = 16 * 1024 / 8;
 /// Longest straight-line run translated into one block.

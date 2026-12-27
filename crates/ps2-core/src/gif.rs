@@ -55,6 +55,16 @@ impl Gif {
 
     /// Feed consecutive quadwords.
     pub fn process_quads(&mut self, gs: &mut GsFront, data: &[u8]) {
+        self.feed::<false>(gs, data);
+    }
+
+    /// Feed consecutive quadwords up to the end of a packet. False = the
+    /// data ran out first.
+    pub fn process_packet(&mut self, gs: &mut GsFront, data: &[u8]) -> bool {
+        self.feed::<true>(gs, data)
+    }
+
+    fn feed<const TO_EOP: bool>(&mut self, gs: &mut GsFront, data: &[u8]) -> bool {
         let mut quads = data.as_chunks::<16>().0;
         while let [q, rest @ ..] = quads {
             if self.nloop > 0 && self.flg >= 2 {
@@ -62,12 +72,16 @@ impl Gif {
                 gs.write_image(quads[..n].as_flattened());
                 self.nloop -= n as u32;
                 quads = &quads[n..];
-                continue;
+            } else {
+                let v = u128::from_le_bytes(*q);
+                self.process(gs, v as u64, (v >> 64) as u64);
+                quads = rest;
             }
-            let v = u128::from_le_bytes(*q);
-            self.process(gs, v as u64, (v >> 64) as u64);
-            quads = rest;
+            if TO_EOP && self.end_of_packet() {
+                return true;
+            }
         }
+        false
     }
 
     /// Feed one quadword from DMA.

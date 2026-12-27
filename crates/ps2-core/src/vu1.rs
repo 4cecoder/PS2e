@@ -1143,16 +1143,11 @@ impl Vu1 {
             let st = gif.debug_state();
             warn!(target: "ps2_core::vu1", start, state = format_args!("{st:?}"), "XGKICK with GIF mid-packet");
         }
-        let mut qw = start as u32;
-        for _ in 0..1024 {
-            let v = self.data_qword(qw);
-            qw += 1;
-            let lo = v[0] as u64 | ((v[1] as u64) << 32);
-            let hi = v[2] as u64 | ((v[3] as u64) << 32);
-            gif.process(gs, lo, hi);
-            if gif.end_of_packet() {
-                return;
-            }
+        // Once around data memory from the start address, at most.
+        let from = (start as u32 & self.data_qw_mask) as usize * 16;
+        let (head, tail) = self.data.split_at(from);
+        if gif.process_packet(gs, tail) || gif.process_packet(gs, head) {
+            return;
         }
         // No EOP within data memory: the packet's continuation isn't
         // written yet (the OSD kicks split packets). Abandon it so the

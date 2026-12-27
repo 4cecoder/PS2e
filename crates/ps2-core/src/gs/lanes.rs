@@ -44,7 +44,10 @@ struct Shared {
     /// lane is past the chunk it held.
     ring: [UnsafeCell<Chunk>; RING],
     submitted: AtomicUsize,
+    /// Workers asleep. This and `waking` change only under `gate`.
     sleepers: AtomicUsize,
+    /// A worker was woken and has not looked for work yet.
+    waking: AtomicBool,
     stop: AtomicBool,
     failed: AtomicBool,
     gate: Mutex<()>,
@@ -58,6 +61,23 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 impl Shared {
+    /// Wake one sleeping worker, unless one is already on its way. It wakes
+    /// the next, so that the GS thread pays for one wake-up at most.
+    fn wake_one(&self) {
+        if self.sleepers.load(Ordering::SeqCst) == 0 || self.waking.load(Ordering::SeqCst) {
+            return;
+        }
+        let _guard = self.gate.lock().unwrap();
+        if self.sleepers.load(Ordering::SeqCst) > 0 && !self.waking.swap(true, Ordering::SeqCst) {
+            self.wake.notify_one();
+        }
+    }
+
+    fn any_work(&self) -> bool {
+        let n = self.submitted.load(Ordering::SeqCst);
+        self.lanes.iter().any(|l| l.done.load(Ordering::Relaxed) < n && !l.busy.load(Ordering::Relaxed))
+    }
+
     /// Draw everything waiting in one free lane. False = no lane to take.
     fn help(&self, from: usize) -> bool {
         for i in 0..LANES {
@@ -103,16 +123,19 @@ impl Shared {
             }
             spins = 0;
             let seen = self.submitted.load(Ordering::SeqCst);
-            let guard = self.gate.lock().unwrap();
+            let mut guard = self.gate.lock().unwrap();
             self.sleepers.fetch_add(1, Ordering::SeqCst);
             // `submit` looks at `sleepers` after raising `submitted`, so
             // either it sees this thread or this thread sees the chunk.
             if self.submitted.load(Ordering::SeqCst) == seen && !self.stop.load(Ordering::SeqCst) {
-                drop(self.wake.wait(guard).unwrap());
-            } else {
-                drop(guard);
+                guard = self.wake.wait(guard).unwrap();
+                self.waking.store(false, Ordering::SeqCst);
             }
             self.sleepers.fetch_sub(1, Ordering::SeqCst);
+            drop(guard);
+            if self.any_work() {
+                self.wake_one();
+            }
         }
     }
 
@@ -135,6 +158,7 @@ impl LanePool {
             ring: std::array::from_fn(|_| UnsafeCell::default()),
             submitted: AtomicUsize::new(0),
             sleepers: AtomicUsize::new(0),
+            waking: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             gate: Mutex::new(()),
@@ -143,7 +167,8 @@ impl LanePool {
         // The emulator thread and the GS thread, which helps while it
         // waits, need a core each.
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let threads = (0..cores.saturating_sub(2).clamp(1, LANES - 1))
+        // Past six workers they mostly wait for each other's cache lines.
+        let threads = (0..cores.saturating_sub(2).clamp(1, 6))
             .map(|id| {
                 let shared = shared.clone();
                 std::thread::Builder::new().name(format!("gs-draw-{id}")).spawn(move || shared.work(id)).expect("failed to spawn a GS worker")
@@ -169,10 +194,7 @@ impl LanePool {
         // none looks at the new one before `submitted` says so.
         fill(unsafe { &mut *s.ring[n % RING].get() });
         s.submitted.store(n + 1, Ordering::SeqCst);
-        if s.sleepers.load(Ordering::SeqCst) > 0 {
-            drop(s.gate.lock().unwrap());
-            s.wake.notify_all();
-        }
+        s.wake_one();
         self.waiting = true;
     }
 
