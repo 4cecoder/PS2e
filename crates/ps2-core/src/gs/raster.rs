@@ -1091,7 +1091,14 @@ impl SoftRaster {
 
     /// This rasterizer's pipe for a primitive drawn under `env`: the
     /// palette block, and the loop selection the row code reads.
-    fn pixel_pipe(&mut self, host: &mut Host, env: DrawEnv) -> PixelPipe {
+    fn pixel_pipe(&mut self, host: &mut Host, mut env: DrawEnv) -> PixelPipe {
+        // A frame with exactly its alpha masked is drawn like a 24-bit one:
+        // RGB written, the top byte kept. Many games mask alpha for a whole
+        // scene, and the row loops below know the 24-bit case.
+        if env.fbmsk == 0xFF00_0000 && !self.generic_only {
+            env.fbmsk = 0;
+            env.fb24 = true;
+        }
         let clut_off = if env.tme && env.tex.clut_bits != 0 { self.refresh_clut(host, &env.tex) } else { 0 };
         let z_touched = env.zte && !(env.ztst == 1 && env.zmsk);
         // Fogging is only implemented on the generic per-pixel path.

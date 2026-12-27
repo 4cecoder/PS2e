@@ -2087,7 +2087,15 @@ mod tests {
                 }
             }
             gs.write_reg(0x1A, 1); // PRMODECONT: use PRIM
-            gs.write_reg(0x4C, 4 << 16); // FRAME_1: bp 0, fbw 4 (256 px), PSMCT32
+            // FRAME_1: bp 0, fbw 4 (256 px), PSMCT32; the last passes mask
+            // the alpha byte, which must then keep what the frame held.
+            let mask_alpha = pass & 16 != 0;
+            gs.write_reg(0x4C, 4 << 16 | if mask_alpha { 0xFF << 56 } else { 0 });
+            if mask_alpha {
+                for n in 0..256 * 256 {
+                    gs.write_psmct32(0, 4, n % 256, n / 256, rnd(1 << 32) as u32);
+                }
+            }
             gs.write_reg(0x4E, 40); // ZBUF_1: zbp 40, PSMZ32
             gs.write_reg(0x40, (255u64 << 16) | (255u64 << 48)); // SCISSOR_1: 0..255 x 0..255
             gs.write_reg(0x18, 0); // XYOFFSET_1: none
@@ -2169,13 +2177,13 @@ mod tests {
         };
         let mut wrong = Vec::new();
         for stq in [false, true] {
-            for pass in 0..16 {
+            for pass in 0..32 {
                 for kind in ["gouraud triangles", "sprite-like quads", "textured sprites", "untextured sprites"] {
                     let (fast, generic) = (scene(false, pass, kind, stq), scene(true, pass, kind, stq));
                     let n = fast.iter().zip(generic.iter()).filter(|(a, b)| a != b).count();
                     if n > 0 {
                         let by = if stq { "STQ" } else { "UV" };
-                        wrong.push(format!("{kind} by {by}, pass {pass:#06b} (ZTE ATE ABE bilinear): {n} bytes differ"));
+                        wrong.push(format!("{kind} by {by}, pass {pass:#07b} (masked alpha, ZTE ATE ABE bilinear): {n} bytes differ"));
                     }
                 }
             }
