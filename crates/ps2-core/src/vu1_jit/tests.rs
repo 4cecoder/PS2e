@@ -420,6 +420,50 @@ fn random_divide_programs_agree() {
     }
 }
 
+/// FMACs with flag readers, conversions, CLIP and divides at every distance,
+/// and branches between them: the translator drops the flags nothing reads,
+/// and which those are depends on where the readers and block ends fall.
+#[test]
+fn random_flag_programs_agree() {
+    let mut seed = 0x6A09_E667_F3BC_C908u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for round in 0..rounds(600) {
+        let mut p: Vec<(u32, u32)> = Vec::new();
+        while p.len() < 90 {
+            let n = next();
+            let (fs, ft, fd) = ((n >> 8) as u32 & 31, (n >> 16) as u32 & 31, (n >> 24) as u32 & 31);
+            let dest = (n >> 32) as u32 & 0xF;
+            let a_form = |op: u32| upper(0x3C | (op & 3), dest, ft, fs, op >> 2);
+            let u = match n & 15 {
+                0..=5 => upper((n >> 36) as u32 % 0x30, dest, ft, fs, fd),
+                6 | 7 => a_form((n >> 36) as u32 % 0x30),
+                8 => a_form(0x1F), // CLIP
+                9 => a_form(0x2E), // OPMULA
+                _ => NOP_UPPER,
+            };
+            let l = match (n >> 48) & 15 {
+                // FCSET, FCAND, FCOR, FSAND, FMAND, FCGET.
+                k @ 0..=5 => [0x11u32, 0x12, 0x13, 0x16, 0x1A, 0x1C][k as usize] << 25 | (n >> 20) as u32 & 0x1FF_FFFF,
+                // DIV, SQRT, RSQRT, WAITQ, MTIR, MFIR.
+                k @ 6..=9 => (0x40 << 25) | ((n >> 44) as u32 & 0xF) << 21 | (ft << 16) | (fs << 11) | (0xE + (k as u32 & 1)) << 6 | 0x3C | (n >> 52) as u32 & 3,
+                10 if p.last().is_some_and(|q| !super::shared::is_branch(q.1)) => (0x20 << 25) | 1,
+                _ => NOP_LOWER,
+            };
+            p.push((u, l));
+        }
+        p.push((NOP_UPPER, NOP_LOWER));
+        p.push(END);
+        // Wild bits reach operations whose NaN operand order only the ARM
+        // backend copies.
+        if round % 2 == 0 || cfg!(not(target_arch = "aarch64")) { agree(&p) } else { agree_wild(&p) }
+    }
+}
+
 #[test]
 fn random_lower_special_programs_agree() {
     let mut seed = 0x2545_F491_4F6C_DD1Du64;

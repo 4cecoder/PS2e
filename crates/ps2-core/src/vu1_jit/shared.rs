@@ -29,6 +29,10 @@ pub fn flag_pipe_off() -> i32 {
 pub fn flag_cycle_off() -> i32 {
     offset_of!(Vu1, flag_cycle) as i32
 }
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn clip_off() -> i32 {
+    offset_of!(Vu1, clip) as i32
+}
 pub fn next_pc_off() -> i32 {
     offset_of!(Vu1, next_pc) as i32
 }
@@ -105,6 +109,72 @@ pub fn lower_is_nop(instr: u32) -> bool {
 /// (they are 2% of executed lower slots) and does not go stale.
 pub fn lower_reads_flags(instr: u32) -> bool {
     (0x10..=0x1F).contains(&(instr >> 25))
+}
+
+/// Whether the lower slot sees the MAC or status flags the pipeline aged.
+/// The clip flags (the rest of [`lower_reads_flags`]) do not go through it.
+pub fn lower_reads_pipe(instr: u32) -> bool {
+    (0x14..=0x1B).contains(&(instr >> 25))
+}
+
+/// Whether an upper instruction sets the MAC and status flags.
+pub fn sets_flags(upper: u32) -> bool {
+    let op = upper & 0x3F;
+    let slot = if op >= 0x3C { op2(upper) } else { op };
+    slot == 0x2E || fmac_op(slot).is_some()
+}
+
+/// What of the flags a pair has to leave behind for others to see.
+#[derive(Clone, Copy)]
+pub struct FlagUse {
+    /// Its pipeline slot is read, by an instruction four pairs later or
+    /// after the block, which hands over the last four.
+    pub store: bool,
+    /// The flags its upper sets reach such a slot. When not, only their
+    /// sticky copies matter.
+    pub exact: bool,
+}
+
+impl Default for FlagUse {
+    fn default() -> Self {
+        Self { store: true, exact: true }
+    }
+}
+
+/// [`FlagUse`] for each pair of a block, given as `(lower, upper)`.
+pub fn flag_uses(pairs: &[(u32, u32)]) -> Vec<FlagUse> {
+    let n = pairs.len();
+    let store = |k: usize| match pairs.get(k + 4) {
+        Some(&(lower, upper)) => upper & (1 << 31) == 0 && lower_reads_pipe(lower),
+        None => true,
+    };
+    // Backwards: does a slot at or after this pair, and before the next
+    // instruction that sets the flags, get read?
+    let mut seen = false;
+    let mut out = vec![FlagUse::default(); n];
+    for k in (0..n).rev() {
+        seen |= store(k);
+        out[k] = FlagUse { store: store(k), exact: seen };
+        if sets_flags(pairs[k].1) {
+            seen = false;
+        }
+    }
+    out
+}
+
+/// What the translator knows at one point of a block, carried from pair to
+/// pair. The x86 backend keeps all of it in memory and ignores this.
+#[derive(Default)]
+pub struct State {
+    /// Pairs translated so far.
+    pub n: u32,
+    pub flags: FlagUse,
+    /// Sticky flags are waiting in vector registers.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub sticky: bool,
+    /// The result clamp's constants are in their registers.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pub consts: bool,
 }
 
 /// The VI register a lower instruction writes with ALU timing, if any:

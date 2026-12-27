@@ -56,7 +56,7 @@ fn load_vi_for_branch(ops: &mut Ops, r: u32, hz: Hazard) {
 
 /// One instruction pair, in the order the interpreter runs it: age the flag
 /// pipeline, upper, then lower or the I bit's constant.
-pub fn pair(ops: &mut Ops, pc: u16, upper: u32, lower: u32, hz: Hazard) {
+pub fn pair(ops: &mut Ops, _: &mut State, pc: u16, upper: u32, lower: u32, hz: Hazard) {
     let ibit = upper & (1 << 31) != 0;
     if hz.clear_before {
         dynasm!(ops ; .arch x64 ; mov BYTE [rbx + vi_hazard_reg_off()], 0);
@@ -752,7 +752,7 @@ fn lower_mem_special(ops: &mut Ops, instr: u32, dest: u32, it: u32, is: u32) -> 
 /// Leave `next_pc` where the interpreter would and return `status` with the
 /// retired pair count. With `branchy`, r14d holds the terminator's pending
 /// branch: `NO_BRANCH` means it was not taken and `fallthrough` stands.
-pub fn exit(ops: &mut Ops, mask: u16, fallthrough: u16, branchy: bool, status: u32) {
+pub fn exit(ops: &mut Ops, _: &State, mask: u16, fallthrough: u16, branchy: bool, status: u32) {
     if branchy {
         dynasm!(ops ; .arch x64
             ; cmp r14d, NO_BRANCH as i32

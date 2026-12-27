@@ -225,6 +225,8 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
     // The hazard record holds the value from before the current run of
     // writes to `prev_dest`.
     let mut recorded = false;
+    let uses = shared::flag_uses(&block_pairs(vu, pc));
+    let mut st = shared::State::default();
     let dest_of = |lower: u32, upper: u32| {
         if upper & (1 << 31) != 0 { None } else { shared::lower_vi_dest(lower) }
     };
@@ -249,14 +251,15 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
                 clear_before: needed.is_none() && (first || recorded),
                 ..Default::default()
             };
-            emit::pair(&mut ops, cur, upper, lower, hz);
+            st.flags = uses[n as usize];
+            emit::pair(&mut ops, &mut st, cur, upper, lower, hz);
             prev_dest = dest;
             recorded = needed.is_some();
             n += 1;
             cur = (cur + 1) & mask;
             if n >= MAX_PAIRS {
                 emit::exit_hazard(&mut ops, recorded);
-                emit::exit(&mut ops, mask, cur, false, 0);
+                emit::exit(&mut ops, &st, mask, cur, false, 0);
                 break;
             }
             continue;
@@ -266,20 +269,15 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
         // interpreter carries a branch or an E bit found *in* that delay
         // pair into the pair after it; rather than model that (hardware
         // leaves both undefined), leave the rest of the program to the
-        // interpreter. An E-bit terminator is exempt: it returns before the
-        // carried state could be acted on.
+        // interpreter.
         let d = (cur + 1) & mask;
         let (dl, du) = fetch(vu, d);
-        let d_ibit = du & (1 << 31) != 0;
-        // A link register the delay pair writes again is a run of writes
-        // across the terminator: also left to the interpreter.
-        let relinked = branchy && dest_of(lower, upper).is_some() && dest_of(lower, upper) == dest_of(dl, du);
-        if !ebit && (relinked || du & (1 << 30) != 0 || (!d_ibit && shared::is_branch(dl))) {
+        if left_to_interpreter((lower, upper), (dl, du)) {
             // The interpreter takes over from `cur`. Its end-of-pair shift
             // would promote whatever an earlier fallback recorded, so
             // clear that; the hazard record itself may be this pair's.
             emit::clear_written(&mut ops);
-            emit::exit(&mut ops, mask, cur, false, ST_BAIL);
+            emit::exit(&mut ops, &st, mask, cur, false, ST_BAIL);
             break;
         }
 
@@ -292,14 +290,16 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
             clear_before: (first && !reading) || (recorded && read.is_none()),
             ..Default::default()
         };
-        emit::pair(&mut ops, cur, upper, lower, hz);
+        st.flags = uses[n as usize];
+        emit::pair(&mut ops, &mut st, cur, upper, lower, hz);
         // The delay pair's write is what the next block's first pair may
         // branch on, and that pair checks at run time, so record it
         // whether or not anything reads it.
         let delay_set = dest_of(dl, du);
-        emit::pair(&mut ops, d, du, dl, shared::Hazard { set: delay_set, ..Default::default() });
+        st.flags = uses[n as usize + 1];
+        emit::pair(&mut ops, &mut st, d, du, dl, shared::Hazard { set: delay_set, ..Default::default() });
         emit::exit_hazard(&mut ops, delay_set.is_some());
-        emit::exit(&mut ops, mask, (d + 1) & mask, branchy, if ebit { ST_END } else { 0 });
+        emit::exit(&mut ops, &st, mask, (d + 1) & mask, branchy, if ebit { ST_END } else { 0 });
         break;
     }
 
@@ -312,6 +312,38 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
     jit.images[jit.cur].lookup[pc as usize] = Some(entry);
     jit.blocks_compiled += 1;
     entry
+}
+
+/// Whether the translator stops before the terminator `t` with delay pair
+/// `d`, both `(lower, upper)`: the delay pair carries a branch or an E bit
+/// of its own, or writes the terminator's link register again. An E-bit
+/// terminator is exempt: it returns before the carried state could be acted
+/// on.
+fn left_to_interpreter((tl, tu): (u32, u32), (dl, du): (u32, u32)) -> bool {
+    let dest = |lower: u32, upper: u32| if upper & (1 << 31) != 0 { None } else { shared::lower_vi_dest(lower) };
+    let relinked = dest(tl, tu).is_some() && dest(tl, tu) == dest(dl, du);
+    tu & (1 << 30) == 0 && (relinked || du & (1 << 30) != 0 || (du & (1 << 31) == 0 && shared::is_branch(dl)))
+}
+
+/// The pairs [`compile`] translates into the block at `pc`, as
+/// `(lower, upper)`.
+fn block_pairs(vu: &Vu1, pc: u16) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut cur = pc;
+    while out.len() < MAX_PAIRS as usize {
+        let (lower, upper) = fetch(vu, cur);
+        cur = (cur + 1) & vu.pc_mask;
+        if upper & (1 << 30) == 0 && (upper & (1 << 31) != 0 || !shared::is_branch(lower)) {
+            out.push((lower, upper));
+            continue;
+        }
+        let delay = fetch(vu, cur);
+        if !left_to_interpreter((lower, upper), delay) {
+            out.extend([(lower, upper), delay]);
+        }
+        break;
+    }
+    out
 }
 
 fn fetch(vu: &Vu1, pc: u16) -> (u32, u32) {

@@ -188,7 +188,7 @@ fn load_vi_for_branch(ops: &mut Ops, r: u32, hz: Hazard) {
 
 /// One instruction pair, in the order the interpreter runs it: age the flag
 /// pipeline, upper, then lower or the I bit's constant.
-pub fn pair(ops: &mut Ops, pc: u16, upper: u32, lower: u32, hz: Hazard) {
+pub fn pair(ops: &mut Ops, st: &mut State, pc: u16, upper: u32, lower: u32, hz: Hazard) {
     let ibit = upper & (1 << 31) != 0;
     if hz.clear_before {
         stb_zero(ops, vi_hazard_reg_off());
@@ -208,23 +208,23 @@ pub fn pair(ops: &mut Ops, pc: u16, upper: u32, lower: u32, hz: Hazard) {
         stb(ops, 10, vi_hazard_reg_off());
         a64!(ops ; running:);
     }
-    if !ibit && lower_reads_flags(lower) {
-        flag_load(ops);
-    }
     let waits = !ibit && crate::vu1::uses_divider(lower);
     if waits || reads_q(upper) {
-        q_arrive(ops, waits);
+        q_arrive(ops, st, waits);
     }
-    if !upper_is_nop(upper) && !upper_native(ops, upper) {
-        call_upper(ops, pc, upper);
+    if !upper_is_nop(upper) && !upper_native(ops, st, upper) {
+        call_upper(ops, st, pc, upper);
     }
     if ibit {
         // The lower word is the next I; this pair's upper read the old one.
         imm32(ops, 9, lower);
         stw(ops, 9, i_off());
     }
-    if !ibit && !lower_is_nop(lower) && !lower_native(ops, pc, lower, hz) {
-        call_lower(ops, pc, lower);
+    if !ibit && !lower_is_nop(lower) && !lower_native(ops, st, pc, lower, hz) {
+        if lower_reads_flags(lower) {
+            flag_load(ops, st);
+        }
+        call_lower(ops, st, pc, lower);
         if is_branch(lower) {
             // Latch the target before the delay pair can overwrite it: an
             // E-bit pair's delay slot may itself be a branch, whose target
@@ -235,25 +235,31 @@ pub fn pair(ops: &mut Ops, pc: u16, upper: u32, lower: u32, hz: Hazard) {
     if hz.read.is_some() || hz.dynamic {
         stb_zero(ops, vi_hazard_reg_off());
     }
-    flag_store(ops);
-    a64!(ops ; add w23, w23, 1);
+    if st.flags.store {
+        flag_store(ops, st);
+    }
+    st.n += 1;
 }
 
-/// x10 = the pipeline slot the flag readers see this cycle.
-fn flag_slot(ops: &mut Ops) {
-    ldw(ops, 9, flag_cycle_off());
+/// w`r` = this pair's `flag_cycle`. The block keeps the count it started
+/// with in w26; the field itself is stale until the exit or a call.
+fn cycle(ops: &mut Ops, st: &State, r: u8) {
+    a64!(ops ; add WSP(r), w26, st.n);
+}
+
+/// w9 = the pipeline slot of this cycle, an index from x27.
+fn flag_slot(ops: &mut Ops, st: &State) {
+    cycle(ops, st, 9);
     a64!(ops ; and w9, w9, 3);
-    imm32(ops, 10, flag_pipe_off() as u32);
-    a64!(ops ; add x10, x19, x10 ; add x10, x10, x9, lsl 2);
 }
 
 /// Move the divide in flight into Q: when it is due, or at once with
 /// `wait`.
-fn q_arrive(ops: &mut Ops, wait: bool) {
+fn q_arrive(ops: &mut Ops, st: &State, wait: bool) {
     ldb(ops, 9, q_pending_off());
     a64!(ops ; cbz w9, >done);
     if !wait {
-        ldw(ops, 9, flag_cycle_off());
+        cycle(ops, st, 9);
         ldw(ops, 10, q_ready_off());
         a64!(ops ; subs w9, w9, w10 ; b.mi >done);
     }
@@ -264,26 +270,38 @@ fn q_arrive(ops: &mut Ops, wait: bool) {
 }
 
 /// The flag readers see what the pipeline held four pairs ago.
-fn flag_load(ops: &mut Ops) {
-    flag_slot(ops);
-    a64!(ops ; ldr w11, [x10]);
+fn flag_load(ops: &mut Ops, st: &State) {
+    flag_slot(ops, st);
+    a64!(ops ; ldr w11, [x27, w9, uxtw 2]);
     sth(ops, 11, mac_seen_off());
     a64!(ops ; lsr w11, w11, 16);
     sth(ops, 11, status_seen_off());
 }
 
-/// Hand this pair's freshly computed flags to the pipeline and step it.
-fn flag_store(ops: &mut Ops) {
-    flag_slot(ops);
-    ldh(ops, 11, mac_off());
-    ldh(ops, 12, status_off());
-    a64!(ops ; orr w11, w11, w12, lsl 16 ; str w11, [x10]);
-    ldw(ops, 9, flag_cycle_off());
-    a64!(ops ; add w9, w9, 1);
+/// Hand the current flags to this pair's pipeline slot.
+fn flag_store(ops: &mut Ops, st: &State) {
+    flag_slot(ops, st);
+    if status_off() == mac_off() + 2 {
+        ldw(ops, 11, mac_off());
+    } else {
+        ldh(ops, 11, mac_off());
+        ldh(ops, 12, status_off());
+        a64!(ops ; orr w11, w11, w12, lsl 16);
+    }
+    a64!(ops ; str w11, [x27, w9, uxtw 2]);
+}
+
+/// Bring memory up to date for code outside the block, which also destroys
+/// the vector registers.
+fn before_call(ops: &mut Ops, st: &mut State) {
+    settle_sticky(ops, st);
+    st.consts = false;
+    cycle(ops, st, 9);
     stw(ops, 9, flag_cycle_off());
 }
 
-fn call_upper(ops: &mut Ops, pc: u16, instr: u32) {
+fn call_upper(ops: &mut Ops, st: &mut State, pc: u16, instr: u32) {
+    before_call(ops, st);
     let f = super::helpers::upper as *const () as usize;
     a64!(ops ; mov x0, x19);
     imm32(ops, 1, pc as u32);
@@ -292,7 +310,8 @@ fn call_upper(ops: &mut Ops, pc: u16, instr: u32) {
     a64!(ops ; blr x9);
 }
 
-fn call_lower(ops: &mut Ops, pc: u16, instr: u32) {
+fn call_lower(ops: &mut Ops, st: &mut State, pc: u16, instr: u32) {
+    before_call(ops, st);
     let f = super::helpers::lower as *const () as usize;
     a64!(ops ; mov x0, x19 ; mov x1, x20 ; mov x2, x21);
     imm32(ops, 3, pc as u32);
@@ -308,7 +327,7 @@ fn call_lower(ops: &mut Ops, pc: u16, instr: u32) {
 ///
 /// A branch leaves its target in w22 (or leaves the prologue's `NO_BRANCH`
 /// alone when it is not taken), which is where the block's exit reads it.
-fn lower_native(ops: &mut Ops, pc: u16, instr: u32, hz: Hazard) -> bool {
+fn lower_native(ops: &mut Ops, st: &State, pc: u16, instr: u32, hz: Hazard) -> bool {
     let opcode = instr >> 25;
     let it = (instr >> 16) & 0x1F;
     let is = (instr >> 11) & 0x1F;
@@ -386,7 +405,117 @@ fn lower_native(ops: &mut Ops, pc: u16, instr: u32, hz: Hazard) -> bool {
             a64!(ops ; skip:);
             true
         }
-        _ => lower_mem_native(ops, instr) || (opcode == 0x40 && lower_special_native(ops, instr)),
+        // The flag tests. Their result is a write a branch does see, so the
+        // hazard record is not involved.
+        0x11 if native("flags") => {
+            imm32(ops, 9, instr & 0xFF_FFFF); // FCSET
+            stw(ops, 9, clip_off());
+            true
+        }
+        0x12 | 0x13 if native("flags") => {
+            ldw(ops, 9, clip_off());
+            imm32(ops, 10, instr & 0xFF_FFFF);
+            if opcode == 0x12 {
+                a64!(ops ; tst w9, w10 ; cset w9, ne); // FCAND
+            } else {
+                a64!(ops ; orr w9, w9, w10); // FCOR
+                imm32(ops, 10, 0xFF_FFFF);
+                a64!(ops ; cmp w9, w10 ; cset w9, eq);
+            }
+            sth(ops, 9, vi_off(1));
+            true
+        }
+        0x16 | 0x1A | 0x1C if native("flags") => {
+            if it & 0xF == 0 {
+                return true;
+            }
+            if opcode == 0x1C {
+                ldw(ops, 11, clip_off()); // FCGET
+                a64!(ops ; and w11, w11, 0xFFF);
+            } else {
+                flag_slot(ops, st);
+                a64!(ops ; ldr w11, [x27, w9, uxtw 2]);
+                if opcode == 0x16 {
+                    // FSAND keeps the top bit of its immediate in bit 21.
+                    imm32(ops, 10, (instr & 0x7FF) | ((instr >> 10) & 0x800));
+                    a64!(ops ; and w11, w10, w11, lsr 16);
+                } else {
+                    ldh(ops, 10, vi_off(is)); // FMAND
+                    a64!(ops ; and w11, w11, w10);
+                }
+            }
+            sth(ops, 11, vi_off(it));
+            true
+        }
+        _ => lower_mem_native(ops, instr) || (opcode == 0x40 && (lower_special_native(ops, instr) || divide_native(ops, st, instr))),
+    }
+}
+
+/// DIV, SQRT and the moves between the integer and the vector registers.
+fn divide_native(ops: &mut Ops, st: &State, instr: u32) -> bool {
+    if !(0x3C..=0x3F).contains(&(instr & 0x3F)) || !native("div") {
+        return false;
+    }
+    let dest = (instr >> 21) & 0xF;
+    let it = (instr >> 16) & 0x1F;
+    let is = (instr >> 11) & 0x1F;
+    let (n, d) = (vf_rel(is) + ((instr >> 21) & 3) * 4, vf_rel(it) + ((instr >> 23) & 3) * 4);
+    match op2(instr) {
+        id2 @ (0x38 | 0x39) => {
+            a64!(ops ; ldr s1, [x25, d]);
+            if id2 == 0x38 {
+                a64!(ops ; ldr s0, [x25, n] ; fdiv s2, s0, s1);
+            } else {
+                a64!(ops ; fabs s2, s1 ; fsqrt s2, s2);
+            }
+            // The result clamp of `vu_num`, on the bits.
+            a64!(ops ; fmov w9, s2 ; and w10, w9, 0x7FFF_FFFF);
+            imm32(ops, 11, 0x7F7F_FFFF);
+            a64!(ops
+                ; cmp w10, w11
+                ; csel w10, w10, w11, ls
+                ; lsr w12, w10, 23
+                ; cmp w12, 0
+                ; csel w10, wzr, w10, eq
+                ; and w9, w9, 0x8000_0000
+                ; orr w9, w9, w10
+            );
+            if id2 == 0x38 {
+                // Over zero: the largest value, signed like the quotient.
+                a64!(ops
+                    ; fmov w10, s0
+                    ; fmov w12, s1
+                    ; eor w10, w10, w12
+                    ; and w10, w10, 0x8000_0000
+                    ; orr w10, w10, w11
+                    ; fcmp s1, 0.0
+                    ; csel w9, w10, w9, eq
+                );
+            }
+            stw(ops, 9, q_next_off());
+            a64!(ops ; add w9, w26, st.n + 7 ; movz w10, 1);
+            stw(ops, 9, q_ready_off());
+            stb(ops, 10, q_pending_off());
+            true
+        }
+        0x3C => {
+            // MTIR
+            if it & 0xF != 0 {
+                a64!(ops ; ldrh w9, [x25, n]);
+                sth(ops, 9, vi_off(it));
+            }
+            true
+        }
+        0x3D => {
+            // MFIR
+            if it != 0 {
+                ldh(ops, 9, vi_off(is));
+                a64!(ops ; sxth w9, w9 ; dup v0.s4, w9);
+                store_masked(ops, Target::Vf(it), dest, 0);
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -446,6 +575,10 @@ struct Consts {
     /// flag. Lanes outside dest weigh nothing, so a weighted sum of the
     /// compare masks is the masked MAC value.
     weights: [[[u32; 4]; 2]; 16],
+    /// CLIP's bit for each lane above the limit, then below its negative.
+    clip: [[u32; 4]; 2],
+    /// Byte shuffles for the outer product: y z x of fs, z x y of ft.
+    outer: [[u8; 16]; 2],
 }
 
 static CONSTS: Consts = {
@@ -471,11 +604,18 @@ static CONSTS: Consts = {
         min_normal: [0x0080_0000; 4],
         dest,
         weights,
+        clip: [[1, 4, 16, 0], [2, 8, 32, 0]],
+        outer: [
+            [4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 12, 13, 14, 15],
+            [8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15],
+        ],
     }
 };
 
 const C_ABS: i32 = offset_of!(Consts, abs) as i32;
 const C_MAXF: i32 = offset_of!(Consts, max_finite) as i32;
+const C_CLIP: i32 = offset_of!(Consts, clip) as i32;
+const C_OUTER: i32 = offset_of!(Consts, outer) as i32;
 fn c_dest(d: u32) -> u32 {
     offset_of!(Consts, dest) as u32 + (d & 0xF) * 16
 }
@@ -489,13 +629,8 @@ pub fn consts_addr() -> u64 {
 }
 
 /// Translate the upper slot, returning false for an encoding this does not
-/// cover. Only the FMAC families that go through `vf_write`/`acc_write` are
-/// here: MAX/MINI, ABS and the integer conversions skip the result clamp
-/// and the flags, and are rare enough to leave to the interpreter.
-fn upper_native(ops: &mut Ops, instr: u32) -> bool {
-    if !native("fmac") {
-        return false;
-    }
+/// cover.
+fn upper_native(ops: &mut Ops, st: &mut State, instr: u32) -> bool {
     let op = instr & 0x3F;
     // The A-suffixed table mirrors the plain one and writes the accumulator.
     let (table_op, fd) = if (0x3C..=0x3F).contains(&op) {
@@ -503,13 +638,119 @@ fn upper_native(ops: &mut Ops, instr: u32) -> bool {
     } else {
         (op, Some((instr >> 6) & 0x1F))
     };
-    match fmac_op(table_op) {
-        Some((kind, b)) => {
-            fmac(ops, kind, b, instr, fd, order(table_op, fd.is_none()));
-            true
+    if native("fmac") {
+        if let Some((kind, b)) = fmac_op(table_op) {
+            fmac(ops, st, kind, b, instr, fd, order(table_op, fd.is_none()));
+            return true;
         }
-        None => false,
+        if table_op == 0x2E {
+            outer_product(ops, st, instr, fd);
+            return true;
+        }
     }
+    native("convert") && upper_plain(ops, table_op, instr, fd)
+}
+
+/// The upper instructions that leave the MAC and status flags alone and
+/// write their result as it is.
+fn upper_plain(ops: &mut Ops, table_op: u32, instr: u32, fd: Option<u32>) -> bool {
+    let dest = (instr >> 21) & 0xF;
+    let ft = (instr >> 16) & 0x1F;
+    let fs = (instr >> 11) & 0x1F;
+    let to = match (fd, table_op) {
+        (Some(fd), 0x10..=0x17 | 0x1D | 0x1F | 0x2B | 0x2F) => fd,
+        (None, 0x10..=0x17 | 0x1D) => ft,
+        (None, 0x1F) => {
+            // CLIP: fs.xyz against |ft.w|, shifted into the clip flags.
+            ld_vf(ops, 0, fs);
+            a64!(ops
+                ; ldr s1, [x25, vf_rel(ft) + 12]
+                ; ldp q16, q17, [x24, C_CLIP]
+                ; fabs s1, s1
+                ; dup v1.s4, v1.s[0]
+                ; fcmgt v2.s4, v0.s4, v1.s4
+                ; fneg v1.s4, v1.s4
+                ; fcmgt v3.s4, v1.s4, v0.s4
+                ; and v2.b16, v2.b16, v16.b16
+                ; and v3.b16, v3.b16, v17.b16
+                ; orr v2.b16, v2.b16, v3.b16
+                ; addv s2, v2.s4
+                ; fmov w9, s2
+            );
+            ldw(ops, 10, clip_off());
+            a64!(ops ; orr w9, w9, w10, lsl 6 ; and w9, w9, 0xFF_FFFF);
+            stw(ops, 9, clip_off());
+            return true;
+        }
+        _ => return false,
+    };
+    if to == 0 {
+        return true; // the register file discards a write to vf00
+    }
+    ld_vf(ops, 0, fs);
+    if fd.is_none() {
+        match table_op {
+            // ITOF0/4/12/15. Dividing by a power of two is exact, so
+            // converting with fraction bits rounds just the same.
+            0x10 => a64!(ops ; scvtf v0.s4, v0.s4),
+            0x11 => a64!(ops ; scvtf v0.s4, v0.s4, 4),
+            0x12 => a64!(ops ; scvtf v0.s4, v0.s4, 12),
+            0x13 => a64!(ops ; scvtf v0.s4, v0.s4, 15),
+            0x1D => a64!(ops ; fabs v0.s4, v0.s4),
+            // FTOI0/4/12/15 saturate as the instruction does, but a NaN
+            // reads as the largest integer instead of zero.
+            _ => {
+                a64!(ops ; ldr q3, [x24, C_ABS as u32] ; fcmeq v1.s4, v0.s4, v0.s4);
+                match table_op {
+                    0x14 => a64!(ops ; fcvtzs v0.s4, v0.s4),
+                    0x15 => a64!(ops ; fcvtzs v0.s4, v0.s4, 4),
+                    0x16 => a64!(ops ; fcvtzs v0.s4, v0.s4, 12),
+                    _ => a64!(ops ; fcvtzs v0.s4, v0.s4, 15),
+                }
+                a64!(ops ; bif v0.b16, v3.b16, v1.b16);
+            }
+        }
+    } else {
+        // MAX and MINI against a field of ft, I or the whole of ft.
+        match table_op {
+            0x1D | 0x1F => {
+                lds(ops, 1, i_off());
+                a64!(ops ; dup v1.s4, v1.s[0]);
+            }
+            0x2B | 0x2F => ld_vf(ops, 1, ft),
+            _ => {
+                a64!(ops ; ldr s1, [x25, vf_rel(ft) + (table_op & 3) * 4] ; dup v1.s4, v1.s[0]);
+            }
+        }
+        // A signalling NaN would win over a number; Rust's `max` and `min`
+        // quiet it first, so that it loses like any other.
+        a64!(ops ; fminnm v0.s4, v0.s4, v0.s4 ; fminnm v1.s4, v1.s4, v1.s4);
+        if matches!(table_op, 0x10..=0x13 | 0x1D | 0x2B) {
+            a64!(ops ; fmaxnm v0.s4, v0.s4, v1.s4);
+        } else {
+            a64!(ops ; fminnm v0.s4, v0.s4, v1.s4);
+        }
+    }
+    store_masked(ops, Target::Vf(to), dest, 0);
+    true
+}
+
+/// OPMULA and OPMSUB: `fs.yzx * ft.zxy`, into ACC or subtracted from it.
+/// They have no w.
+fn outer_product(ops: &mut Ops, st: &mut State, instr: u32, fd: Option<u32>) {
+    ld_vf(ops, 0, instr >> 11);
+    ld_vf(ops, 1, instr >> 16);
+    a64!(ops
+        ; ldp q16, q17, [x24, C_OUTER]
+        ; tbl v0.b16, {v0.b16}, v16.b16
+        ; tbl v1.b16, {v1.b16}, v17.b16
+        ; fmul v0.s4, v0.s4, v1.s4
+    );
+    if fd.is_some() {
+        ldq(ops, 1, acc_off());
+        a64!(ops ; fsub v0.s4, v1.s4, v0.s4);
+    }
+    finish_fmac(ops, st, (instr >> 21) & 0xE, fd);
 }
 
 /// Which way round the interpreter's compiled code takes the operands of an
@@ -585,7 +826,7 @@ fn measure_orders() -> Vec<[Order; 2]> {
 
 /// `fd` is `Some` for the register-writing form, `None` for the A-suffixed
 /// one that writes the accumulator.
-fn fmac(ops: &mut Ops, kind: Fmac, b: BSrc, instr: u32, fd: Option<u32>, ord: Order) {
+fn fmac(ops: &mut Ops, st: &mut State, kind: Fmac, b: BSrc, instr: u32, fd: Option<u32>, ord: Order) {
     let dest = (instr >> 21) & 0xF;
     let ft = (instr >> 16) & 0x1F;
     let fs = (instr >> 11) & 0x1F;
@@ -661,8 +902,18 @@ fn fmac(ops: &mut Ops, kind: Fmac, b: BSrc, instr: u32, fd: Option<u32>, ord: Or
             }
         }
     }
-    vu_num(ops);
-    update_flags(ops, dest);
+    finish_fmac(ops, st, dest, fd);
+}
+
+/// Clamp the result in v0, set the flags and store it.
+fn finish_fmac(ops: &mut Ops, st: &mut State, dest: u32, fd: Option<u32>) {
+    vu_num(ops, st);
+    if st.flags.exact {
+        update_flags(ops, dest);
+        settle_sticky(ops, st);
+    } else {
+        gather_sticky(ops, st, dest);
+    }
     let target = match fd {
         Some(0) => return, // the register file discards a write to vf00
         Some(r) => Target::Vf(r),
@@ -677,13 +928,13 @@ fn fmac(ops: &mut Ops, kind: Fmac, b: BSrc, instr: u32, fd: Option<u32>, ord: Or
 /// "above the largest finite value" and "exponent zero" is "below the
 /// smallest normal". The result is left in v1; v2 gets the zero-lane mask
 /// and v3 the sign-lane mask for the flags.
-fn vu_num(ops: &mut Ops) {
-    let consts = |ops: &mut Ops| {
-        // v4 abs, v5 sign, v6 largest finite, v7 smallest normal.
+fn vu_num(ops: &mut Ops, st: &mut State) {
+    // v4 abs, v5 sign, v6 largest finite, v7 smallest normal: nothing else
+    // in a block writes these.
+    if !std::mem::replace(&mut st.consts, true) {
         a64!(ops ; ldp q4, q5, [x24, C_ABS]);
         a64!(ops ; ldp q6, q7, [x24, C_MAXF]);
-    };
-    consts(ops);
+    }
     a64!(ops
         ; and v1.b16, v0.b16, v4.b16
         // Unsigned min saturates every magnitude above the largest finite
@@ -726,6 +977,43 @@ fn update_flags(ops: &mut Ops, dest: u32) {
         ; and w3, w2, 0x3F
         ; orr w2, w2, w3, lsl 6
     );
+    sth(ops, 2, status_off());
+}
+
+/// For an FMAC whose flags are replaced before anything can read them: keep
+/// only which lanes were ever zero (v18) or negative (v19), for the sticky
+/// status bits. [`vu_num`] left both masks in v2 and v3.
+fn gather_sticky(ops: &mut Ops, st: &mut State, dest: u32) {
+    if dest != 0xF {
+        a64!(ops
+            ; ldr q16, [x24, c_dest(dest)]
+            ; and v2.b16, v2.b16, v16.b16
+            ; and v3.b16, v3.b16, v16.b16
+        );
+    }
+    if std::mem::replace(&mut st.sticky, true) {
+        a64!(ops ; orr v18.b16, v18.b16, v2.b16 ; orr v19.b16, v19.b16, v3.b16);
+    } else {
+        a64!(ops ; mov v18.b16, v2.b16 ; mov v19.b16, v3.b16);
+    }
+}
+
+/// Add what [`gather_sticky`] kept to the status word.
+fn settle_sticky(ops: &mut Ops, st: &mut State) {
+    if !std::mem::take(&mut st.sticky) {
+        return;
+    }
+    a64!(ops
+        ; umaxv s18, v18.s4
+        ; umaxv s19, v19.s4
+        ; fmov w0, s18
+        ; fmov w1, s19
+        ; and w0, w0, 0x40
+        ; and w1, w1, 0x80
+        ; orr w0, w0, w1
+    );
+    ldh(ops, 2, status_off());
+    a64!(ops ; orr w2, w2, w0);
     sth(ops, 2, status_off());
 }
 
@@ -947,9 +1235,9 @@ fn lower_mem_special(ops: &mut Ops, instr: u32, dest: u32, it: u32, is: u32) -> 
 // --- block entry and exit -------------------------------------------------
 
 /// Leave `next_pc` where the interpreter would and return `status` with the
-/// retired pair count. With `branchy`, w22 holds the terminator's pending
+/// pair count. With `branchy`, w22 holds the terminator's pending
 /// branch: `NO_BRANCH` means it was not taken and `fallthrough` stands.
-pub fn exit(ops: &mut Ops, mask: u16, fallthrough: u16, branchy: bool, status: u32) {
+pub fn exit(ops: &mut Ops, st: &State, mask: u16, fallthrough: u16, branchy: bool, status: u32) {
     if branchy {
         imm32(ops, 9, mask as u32);
         a64!(ops
@@ -962,11 +1250,10 @@ pub fn exit(ops: &mut Ops, mask: u16, fallthrough: u16, branchy: bool, status: u
     }
     imm32(ops, 9, fallthrough as u32);
     sth(ops, 9, next_pc_off());
-    a64!(ops ; done: ; mov w0, w23);
-    if status != 0 {
-        imm32(ops, 9, status);
-        a64!(ops ; orr w0, w0, w9);
-    }
+    a64!(ops ; done:);
+    cycle(ops, st, 9);
+    stw(ops, 9, flag_cycle_off());
+    imm32(ops, 0, status | st.n);
     a64!(ops ; b ->epilogue);
 }
 
@@ -976,22 +1263,25 @@ pub fn prologue(ops: &mut Ops) {
         ; stp x19, x20, [sp, 16]
         ; stp x21, x22, [sp, 32]
         ; stp x23, x24, [sp, 48]
-        ; stp x25, x26, [sp, -16]!
+        ; stp x25, x26, [sp, -32]!
+        ; stp x27, x28, [sp, 16]
         ; mov x19, x0
         ; mov x20, x1
         ; mov x21, x2
-        ; movz w23, 0
     );
     imm32(ops, 22, NO_BRANCH);
     imm64(ops, 24, consts_addr());
     imm32(ops, 25, offset_of!(Vu1, vf) as u32);
-    a64!(ops ; add x25, x19, x25);
+    imm32(ops, 27, flag_pipe_off() as u32);
+    a64!(ops ; add x25, x19, x25 ; add x27, x19, x27);
+    ldw(ops, 26, flag_cycle_off());
 }
 
 pub fn epilogue(ops: &mut Ops) {
     a64!(ops
         ; ->epilogue:
-        ; ldp x25, x26, [sp], 16
+        ; ldp x27, x28, [sp, 16]
+        ; ldp x25, x26, [sp], 32
         ; ldp x19, x20, [sp, 16]
         ; ldp x21, x22, [sp, 32]
         ; ldp x23, x24, [sp, 48]
