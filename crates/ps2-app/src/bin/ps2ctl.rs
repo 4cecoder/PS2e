@@ -56,6 +56,13 @@ const AGENT_GUIDE: &str = r#"PS2e AI-Agent Zero-to-1:1 Reverse-Engineering & Ver
    ps2ctl scan list 20                 # Print matching addresses
    ps2ctl until ee <addr> 4 changed max 300v
 
+   # Debugger (no GDB): runs stop at a hit and say why.
+   ps2ctl break add ee <addr|sym>      # watch add ee <addr> <len> [w]
+   ps2ctl run 5v json                  # stop reason, pc, ra, addr, old/new, dma channel
+   ps2ctl continue max 2v              # always bounded
+   ps2ctl step ee 10; ps2ctl finish ee max 1v; ps2ctl until pc ee <addr> max 30v
+   ps2ctl sym load game.elf; ps2ctl disasm pc 12; ps2ctl bt   # bt is heuristic
+
 5. 1:1 VISUAL PARITY VERIFICATION (PS2 ground truth vs native port)
    ps2ctl frame captures/ps2_scene.png
    ps2ctl diff captures/ps2_scene.png captures/native_scene.png captures/diff.png

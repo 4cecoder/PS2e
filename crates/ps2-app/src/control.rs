@@ -35,6 +35,8 @@ use crate::cheatfile;
 use crate::pad;
 use crate::scan;
 
+mod dbg;
+
 /// Emulation granularity, matching the headless loop's slice. Held buttons
 /// are re-applied and TTY drained on these boundaries, so a `run` behaves
 /// the way the same span of `--press` scripting does.
@@ -528,6 +530,8 @@ pub struct Controller {
     /// The console's own video timing for `reset` (the CLI `--region`);
     /// `sys.region()` is whatever the last program left in SMODE1.
     region: Region,
+    /// Breakpoints, watchpoints and the stop that ended the last command.
+    dbg: dbg::DbgState,
 }
 
 impl Default for Controller {
@@ -542,6 +546,7 @@ impl Default for Controller {
             scan: None,
             slots: vec![None; STATE_SLOTS],
             region: Region::Ntsc,
+            dbg: dbg::DbgState::default(),
         }
     }
 }
@@ -569,6 +574,9 @@ impl Controller {
     /// Advance by a plain cycle count, keeping the held buttons applied and
     /// draining the per-slice outputs the batch loop also drains.
     fn advance_cycles(&mut self, sys: &mut Ps2System, cycles: u64) {
+        if self.dbg.engaged() {
+            return self.dbg_advance(sys, cycles);
+        }
         let target = sys.cycles.saturating_add(cycles);
         while sys.cycles < target {
             sys.bus.sio2.buttons = self.held;
@@ -589,6 +597,9 @@ impl Controller {
                 for _ in 0..n {
                     let d = sys.cycles_to_next_vblank();
                     self.advance_cycles(sys, d);
+                    if self.dbg.stopped() {
+                        break;
+                    }
                     self.vblanks += 1;
                 }
             }
@@ -651,6 +662,10 @@ impl Controller {
     }
 
     pub fn execute(&mut self, sys: &mut Ps2System, line: &str, debugger_owns: bool) -> Reply {
+        dbg::execute(self, sys, line, debugger_owns)
+    }
+
+    fn execute_inner(&mut self, sys: &mut Ps2System, line: &str, debugger_owns: bool) -> Reply {
         let mut words = line.split_whitespace();
         let cmd = words.next().unwrap_or("");
         let args: Vec<&str> = words.collect();
@@ -760,6 +775,9 @@ impl Controller {
                 for (mask, len) in parsed {
                     self.held = mask;
                     cycles += self.advance(sys, len);
+                    if self.dbg.stopped() {
+                        break;
+                    }
                 }
                 self.held = prev;
                 sys.bus.sio2.buttons = self.held;
@@ -789,6 +807,9 @@ impl Controller {
                     }
                     cycles += self.advance(sys, RunLength::Vblanks(1));
                     vblanks += 1;
+                    if self.dbg.stopped() {
+                        break false;
+                    }
                     cur = frame_fingerprint(sys);
                     if (cur.0, cur.1, cur.2) != (bw, bh, bhash) {
                         break true;
@@ -850,6 +871,9 @@ impl Controller {
                     }
                     cycles += self.advance(sys, RunLength::Vblanks(1));
                     vblanks += 1;
+                    if self.dbg.stopped() {
+                        break false;
+                    }
                     value = match read_value(sys, core, addr, width) {
                         Ok(v) => v,
                         Err(e) => return Reply::err(e),
@@ -1265,6 +1289,32 @@ framehash              <w> <h> <fnv1a64_hex> luma=<mean> of current display
 frameb [rgb24|png]     display over the socket: <w> <h> <fmt>, then one
                        base64 line (top-down RGB24, or a PNG file)
 vram <path>            write the raw 4 MiB GS VRAM (no image: mixed formats)
+break add|del <ee|iop> <addr>   breakpoint (addr: hex, pc/ra/sp, or symbol[+hex])
+break list [ee|iop]    list breakpoints
+watch add|del <ee|iop> <addr> <len> [w]
+                       write watchpoint (1-4096 bytes; DMA writers are named;
+                       read watches are not supported)
+watch list [ee|iop]    list watchpoints
+continue max <n>[s|c|v]  run until a break/watch hits or max elapses (bounded)
+step [ee|iop] [n]      execute n instructions (default 1, up to 1000000)
+finish [ee|iop] [max <n>[s|c|v]]
+                       run until return to the current ra with sp restored
+                       (default max 1v)
+until pc [ee|iop] <addr> max <n>[s|c|v]
+                       run until the core's pc reaches addr
+                       run/press/seq/until/continue stop at a break or watch hit
+                       and reply 'stopped reason=.. core=.. pc=.. ra=.. [addr=..
+                       old=.. new=.. writer_pc=.. dma=..] cycle=..'
+                       break/watch/continue/step/finish/until pc, and run/press/
+                       seq/until, take a trailing 'json' for a one-line object
+disasm [ee|iop] <addr|pc> [n]   disassemble n instructions (default 8, max 1024;
+                       EE: MIPS III + MMI + COP0/1/2; unknown -> .word)
+sym load <elf|map>     load symbols (ELF32 .symtab, nm, ld map, 'addr name'
+                       or 'name addr' lines); names then work for any addr
+sym [ee|iop] <name|addr>   resolve a name, or name an address (name+off)
+sym find <text>        symbols whose name contains text; sym clear drops all
+bt [ee|iop] [n]        HEURISTIC call stack: prologue scan for frame size and
+                       saved ra; wrong for dynamic sp or tail calls
 disc open              open the tray, keeping the disc that was in it
 disc close [path]      close it on a new image, else on the one lifted out
 cheat list             pnach sections for the disc, and their enable state

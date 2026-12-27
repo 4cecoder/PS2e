@@ -1,6 +1,7 @@
 //! Write watching shared by the gdb stub and the headless `--watch` log:
 //! which RAM offset a target address names, and which DMA engine wrote it.
 
+use crate::breaks::DmaWrite;
 use crate::{Target, Watchpoint, canonical, peek};
 use ps2_core::Ps2System;
 use ps2_core::bus::DmaWatch;
@@ -32,9 +33,9 @@ pub(crate) fn disarm_dma(sys: &mut Ps2System, t: Target, addr: u32, len: u32) {
     }
 }
 
-/// One line per DMA run recorded since the hits were last cleared that
-/// overlaps the watched bytes; empty when the core itself wrote them.
-pub(crate) fn dma_writers(sys: &Ps2System, t: Target, addr: u32, len: u32) -> Vec<String> {
+/// DMA runs recorded since the hits were last cleared that overlap the
+/// watched bytes; empty when the core itself wrote them.
+pub(crate) fn dma_writes(sys: &Ps2System, t: Target, addr: u32, len: u32) -> Vec<DmaWrite> {
     let Some(start) = ram_offset(t, addr) else { return Vec::new() };
     let (s, e) = (u64::from(start), u64::from(start) + u64::from(len));
     sys.bus
@@ -45,13 +46,21 @@ pub(crate) fn dma_writers(sys: &Ps2System, t: Target, addr: u32, len: u32) -> Ve
                 && u64::from(h.start) < e
                 && s < u64::from(h.start) + u64::from(h.bytes)
         })
-        .map(|h| {
-            format!(
-                "watchpoint at {addr:#x} hit by {} DMA, dest={:#x} size={:#x}, cycle {}",
-                h.channel, h.start, h.bytes, h.cycle
-            )
-        })
+        .map(|h| DmaWrite { channel: h.channel, start: h.start, bytes: h.bytes, cycle: h.cycle })
         .collect()
+}
+
+/// The console line naming a DMA engine as the writer of a watched range.
+pub(crate) fn dma_line(addr: u32, w: &DmaWrite) -> String {
+    format!(
+        "watchpoint at {addr:#x} hit by {} DMA, dest={:#x} size={:#x}, cycle {}",
+        w.channel, w.start, w.bytes, w.cycle
+    )
+}
+
+/// One line per DMA run that wrote the watched bytes.
+pub(crate) fn dma_writers(sys: &Ps2System, t: Target, addr: u32, len: u32) -> Vec<String> {
+    dma_writes(sys, t, addr, len).iter().map(|w| dma_line(addr, w)).collect()
 }
 
 /// Headless writer log. Single-steps the machine (interpreted, so pair it

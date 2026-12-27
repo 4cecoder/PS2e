@@ -55,3 +55,41 @@ ps2ctl diff captures/ps2_scene.png captures/native_scene.png captures/diff_heatm
 # {"width":512,"height":448,"mae_rgb":4.210,"psnr_db":31.42,"diff_pct":1.85}
 ```
 The optional 3rd argument writes a 4x amplified RGB error heatmap PNG so visual mismatches are immediately obvious.
+
+## Debugging without GDB
+
+Breakpoints, write watchpoints and stepping run on the same machinery as the
+gdb stub, driven from the control port. They are available while no gdb
+client is attached.
+
+```bash
+ps2ctl break add ee 00181078            # also pc/ra/sp, or a symbol name
+ps2ctl watch add ee 00200000 4 w        # write watch; DMA writers are named
+ps2ctl run 5v                           # stops at a hit and says why
+# stopped reason=watch core=ee pc=0x... ra=0x... addr=0x00200000 old=0x0 new=0x5 writer_pc=0x... cycle=...
+ps2ctl continue max 2v                  # always bounded: stops or reports 'limit'
+ps2ctl step ee 10                       # n instructions
+ps2ctl finish ee max 1v                 # until return to the entry ra, sp restored
+ps2ctl until pc ee 00181100 max 30v
+ps2ctl run 5v json                      # one-line JSON with the same fields
+```
+
+While breakpoints or watchpoints exist, or `finish`/`until pc` is running, the
+EE runs single-issue and one instruction at a time, which is slower and
+changes cycle timing against a free run. Read watchpoints are not supported:
+the bus has no read hook.
+
+Symbols and code reading, also over the control port:
+
+```bash
+ps2ctl sym load game.elf             # ELF32 .symtab, or an nm / ld map / 'addr name' file
+ps2ctl break add ee main+0x10        # symbols work wherever an address does
+ps2ctl sym 001810a8                  # -> 0x001810a8 loadModule+0x30
+ps2ctl disasm pc 12                  # EE: MIPS III, MMI, COP0/1/2 (VU0 macro); .word if unknown
+ps2ctl bt                            # HEURISTIC stack walk from prologue scans
+```
+
+`bt` reads the code for `addiu sp,sp,-N` and `sd ra,off(sp)`; it is wrong for
+functions that move sp conditionally or dynamically and for tail calls. Every
+reply that lists frames says so. The symbol table is shared by both cores, so
+load IOP module symbols only when you are debugging the IOP.

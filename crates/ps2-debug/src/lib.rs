@@ -20,16 +20,23 @@
 //! every instruction against a byte snapshot — slow but exact, and they
 //! catch DMA writes too.
 
+mod backtrace;
+mod breaks;
 mod packet;
+mod disasm;
 mod registers;
+mod symbols;
 mod watch;
 
+pub use breaks::{CoreBreaks, DmaWrite, Hit, Outcome, Session, WatchHit, step_checked, step_core};
 pub use registers::Target;
+pub use backtrace::{Frame, walk as backtrace};
+pub use disasm::{Insn, disasm};
+pub use symbols::Syms;
 pub use watch::WatchLog;
 
 use packet::{Item, Receiver};
-use ps2_core::{EE_PER_IOP, Ps2System};
-use std::collections::HashSet;
+use ps2_core::Ps2System;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
@@ -150,47 +157,28 @@ impl DebugServer {
     fn run_slice(&mut self, sys: &mut Ps2System, budget_cycles: u64) {
         let end = sys.cycles + budget_cycles;
         while sys.cycles < end {
-            if let Some(stub) = &mut self.ee
-                && stub.client.is_some()
-            {
-                // A resume skips the pc it resumes from; a handler entered
-                // on the way there is a new pc, and must still be checked.
-                let entered = take_pending_interrupt(sys, Target::Ee);
-                if !(std::mem::take(&mut stub.resume_skip) && !entered)
-                    && stub.breakpoints.contains(&ee_canonical(sys.ee.pc))
-                {
-                    stub.stop(b"T05thread:01;");
-                    return;
+            let ee = self.ee.as_mut().filter(|s| s.client.is_some()).map(|s| &mut s.breaks);
+            let iop = self.iop.as_mut().filter(|s| s.client.is_some()).map(|s| &mut s.breaks);
+            let hits = step_checked(sys, ee, iop);
+            if hits.is_empty() {
+                continue;
+            }
+            for hit in hits {
+                match hit {
+                    Hit::Break { target } => self.stub(target).stop(b"T05thread:01;"),
+                    Hit::Watch { target, hit, .. } => self.stub(target).report_watch(&hit),
                 }
             }
-            // The IOP only executes on every 8th EE cycle; check its
-            // breakpoints (and consume its resume_skip) just before those.
-            if sys.cycles.is_multiple_of(EE_PER_IOP)
-                && let Some(stub) = &mut self.iop
-                && stub.client.is_some()
-            {
-                let entered = take_pending_interrupt(sys, Target::Iop);
-                if !(std::mem::take(&mut stub.resume_skip) && !entered)
-                    && stub.breakpoints.contains(&iop_canonical(sys.iop.pc))
-                {
-                    stub.stop(b"T05thread:01;");
-                    return;
-                }
-            }
-            sys.step();
-            let mut stopped = false;
-            if let Some(stub) = &mut self.ee {
-                stopped |= stub.check_watchpoints(sys);
-            }
-            if let Some(stub) = &mut self.iop {
-                stopped |= stub.check_watchpoints(sys);
-            }
-            // DMA runs recorded for this step have been read by now.
-            sys.bus.dma_hits.clear();
-            if stopped {
-                return;
-            }
+            return;
         }
+    }
+
+    fn stub(&mut self, t: Target) -> &mut Stub {
+        let s = match t {
+            Target::Ee => self.ee.as_mut(),
+            Target::Iop => self.iop.as_mut(),
+        };
+        s.expect("a hit names a target with a stub")
     }
 }
 
@@ -199,19 +187,13 @@ struct Stub {
     target: Target,
     listener: TcpListener,
     client: Option<Client>,
-    /// Breakpoint addresses, stored segment-folded so a breakpoint set on
-    /// a KSEG0 address also hits its KSEG1/KUSEG aliases.
-    breakpoints: HashSet<u32>,
-    /// Write watchpoints, polled against a snapshot after every step.
-    watchpoints: Vec<Watchpoint>,
+    /// Breakpoints and write watchpoints, shared with the control port.
+    breaks: CoreBreaks,
     /// A detach cleared the watchpoints without a `Ps2System` in reach; the
     /// bus's DMA watch ranges for this target are dropped on the next pump.
     dma_stale: bool,
     /// Execution is suspended, waiting for debugger commands.
     halted: bool,
-    /// Skip the breakpoint check for the first instruction after a resume so
-    /// continuing from a breakpointed pc makes progress.
-    resume_skip: bool,
     no_ack: bool,
 }
 
@@ -240,11 +222,9 @@ impl Stub {
             target,
             listener,
             client: None,
-            breakpoints: HashSet::new(),
-            watchpoints: Vec::new(),
+            breaks: CoreBreaks::new(target),
             dma_stale: false,
             halted: false,
-            resume_skip: false,
             no_ack: false,
         })
     }
@@ -279,8 +259,7 @@ impl Stub {
     fn detach(&mut self, reason: &str) {
         info!(target: "ps2_debug", "{} debugger detached ({reason})", self.target.hostname());
         self.client = None;
-        self.breakpoints.clear();
-        self.watchpoints.clear();
+        self.breaks.clear();
         self.dma_stale = true;
         self.halted = false;
         self.no_ack = false;
@@ -329,23 +308,8 @@ impl Stub {
         }
     }
 
-    /// Execute exactly one instruction of this stub's core. For the IOP that
-    /// means running the interleave until its next 1-of-8 slot.
     fn step_target(&mut self, sys: &mut Ps2System) {
-        // Entering a handler is a step of its own, as it is on hardware.
-        if take_pending_interrupt(sys, self.target) {
-            return;
-        }
-        match self.target {
-            Target::Ee => sys.step(),
-            Target::Iop => loop {
-                let iop_slot = sys.cycles.is_multiple_of(EE_PER_IOP);
-                sys.step();
-                if iop_slot {
-                    break;
-                }
-            },
-        }
+        step_core(sys, self.target);
     }
 
     /// Enter the halted state and send the (deferred) stop reply.
@@ -361,41 +325,16 @@ impl Stub {
         }
     }
 
-    /// Re-snapshot all watchpoints, e.g. when resuming: memory edited while
-    /// halted must not read as a program write.
-    fn refresh_watchpoints(&mut self, sys: &mut Ps2System) {
-        let t = self.target;
-        for wp in &mut self.watchpoints {
-            for i in 0..wp.len {
-                wp.old[i as usize] = peek(sys, t, wp.addr.wrapping_add(i)).unwrap_or(0);
-            }
-        }
-    }
-
-    /// Compare watched bytes against their snapshot; on a change, halt and
-    /// send the watch stop reply. Returns true when execution must stop.
-    fn check_watchpoints(&mut self, sys: &mut Ps2System) -> bool {
-        if self.client.is_none() || self.watchpoints.is_empty() {
-            return false;
-        }
-        let t = self.target;
-        let hit = self.watchpoints.iter().position(|wp| {
-            (0..wp.len)
-                .any(|i| peek(sys, t, wp.addr.wrapping_add(i)).unwrap_or(0) != wp.old[i as usize])
-        });
-        let Some(idx) = hit else {
-            return false;
-        };
-        let (addr, len) = (self.watchpoints[idx].addr, self.watchpoints[idx].len);
-        self.refresh_watchpoints(sys);
+    /// Send the stop reply for a watch hit and halt.
+    fn report_watch(&mut self, hit: &WatchHit) {
         // A DMA engine leaves no pc to stop at, so name it in the console
         // before the stop reply; the core's own stores stop just past them.
-        for line in watch::dma_writers(sys, self.target, addr, len) {
+        for w in &hit.dma {
+            let line = watch::dma_line(hit.addr, w);
             info!(target: "ps2_debug", "{line}");
             self.send_reply(format!("O{}", packet::to_hex(format!("{line}\n").as_bytes())).as_bytes());
         }
-        self.stop(format!("T05watch:{addr:x};thread:01;").as_bytes());
-        true
+        self.stop(format!("T05watch:{:x};thread:01;", hit.addr).as_bytes());
     }
 
     fn send_raw(&mut self, data: &[u8]) {
@@ -426,13 +365,13 @@ impl Stub {
         // connection state are handled here; everything else returns a reply.
         match text.as_bytes() {
             [b'c', ..] | [b'C', ..] => {
-                self.refresh_watchpoints(sys);
+                self.breaks.refresh(sys);
                 self.halted = false;
-                self.resume_skip = true;
+                self.breaks.skip_next_break();
                 return; // reply comes when we stop
             }
             [b's', ..] | [b'S', ..] => {
-                self.refresh_watchpoints(sys);
+                self.breaks.refresh(sys);
                 self.step_target(sys);
                 self.send_reply(b"T05thread:01;");
                 return;
@@ -452,12 +391,12 @@ impl Stub {
         if let Some(rest) = text.strip_prefix("vCont;") {
             match rest.as_bytes().first() {
                 Some(b'c') | Some(b'C') => {
-                    self.refresh_watchpoints(sys);
+                    self.breaks.refresh(sys);
                     self.halted = false;
-                    self.resume_skip = true;
+                    self.breaks.skip_next_break();
                 }
                 Some(b's') | Some(b'S') => {
-                    self.refresh_watchpoints(sys);
+                    self.breaks.refresh(sys);
                     self.step_target(sys);
                     self.send_reply(b"T05thread:01;");
                 }
@@ -620,27 +559,19 @@ impl Stub {
             .unwrap_or(4);
         match ty {
             "0" | "1" => {
-                let key = canonical(self.target, addr);
                 if insert {
-                    self.breakpoints.insert(key);
+                    self.breaks.add_break(addr);
                 } else {
-                    self.breakpoints.remove(&key);
+                    self.breaks.del_break(addr);
                 }
                 b"OK".to_vec()
             }
             "2" => {
                 let len = kind.clamp(1, 4096);
                 if insert {
-                    let t = self.target;
-                    let old = (0..len)
-                        .map(|i| peek(sys, t, addr.wrapping_add(i)).unwrap_or(0))
-                        .collect();
-                    self.watchpoints.push(Watchpoint { addr, len, old });
-                    watch::arm_dma(sys, t, addr, len);
+                    self.breaks.add_watch(sys, addr, len);
                 } else {
-                    self.watchpoints
-                        .retain(|w| !(w.addr == addr && w.len == len));
-                    watch::disarm_dma(sys, self.target, addr, len);
+                    self.breaks.del_watch(sys, addr, len);
                 }
                 b"OK".to_vec()
             }
@@ -709,4 +640,10 @@ fn write_memory(sys: &mut Ps2System, t: Target, addr: u32, bytes: &[u8]) -> Vec<
         }
     }
     b"OK".to_vec()
+}
+
+/// Segment-fold `addr` the way breakpoints are keyed, so two spellings of
+/// one location compare equal.
+pub fn fold_addr(t: Target, addr: u32) -> u32 {
+    canonical(t, addr)
 }
