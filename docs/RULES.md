@@ -123,7 +123,7 @@ The files you change decide how much is tested.
 |---|---|
 | Only docs | Link check |
 | The app, `ps2ctl` or tools | Link check and quick tests on Linux |
-| The emulated machine (`ps2-core`), the debugger or dependencies | All of the above, and deep tests: macOS ARM, Windows, and the core with its recompiler and threads switched off |
+| The emulated machine (`ps2-core`), the debugger or dependencies | All of the above, and deep tests: Linux ARM, Windows, and the core with its recompiler and threads switched off |
 
 The rules are in `tools/ci_scope.sh`. The pipeline has no BIOS, so run this
 yourself after changing the IOP or its recompiler:
