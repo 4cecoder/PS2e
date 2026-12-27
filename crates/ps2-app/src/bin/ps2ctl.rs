@@ -187,21 +187,34 @@ fn connect(port: u16, wait_secs: f64) -> TcpStream {
     }
 }
 
-fn send_one(writer: &mut TcpStream, reader: &mut BufReader<TcpStream>, cmd: &str) -> bool {
-    writer.write_all(format!("{cmd}\n").as_bytes()).expect("send command");
-    let mut status = String::new();
-    if reader.read_line(&mut status).expect("read status") == 0 {
-        eprintln!("ps2ctl: connection closed before status");
-        std::process::exit(2);
+/// The emulator went away: say so and exit 2, so a script can tell this from
+/// a command the emulator rejected (exit 1).
+fn lost(when: &str, why: &str) -> ! {
+    eprintln!("ps2ctl: connection {why} {when}");
+    std::process::exit(2);
+}
+
+/// Read one line of the reply into `line`; `when` names the moment for the
+/// error message.
+fn read_reply_line(reader: &mut BufReader<TcpStream>, line: &mut String, when: &str) {
+    line.clear();
+    match reader.read_line(line) {
+        Ok(0) => lost(when, "closed"),
+        Ok(_) => {}
+        Err(e) => lost(when, &format!("lost ({e})")),
     }
+}
+
+fn send_one(writer: &mut TcpStream, reader: &mut BufReader<TcpStream>, cmd: &str) -> bool {
+    if let Err(e) = writer.write_all(format!("{cmd}\n").as_bytes()) {
+        lost("while sending", &format!("lost ({e})"));
+    }
+    let mut status = String::new();
+    read_reply_line(reader, &mut status, "before status");
     let ok = status.trim() == "ok";
     let mut line = String::new();
     loop {
-        line.clear();
-        if reader.read_line(&mut line).expect("read reply") == 0 {
-            eprintln!("ps2ctl: connection closed mid-reply");
-            std::process::exit(2);
-        }
+        read_reply_line(reader, &mut line, "mid-reply");
         let l = line.trim_end_matches(['\r', '\n']);
         if l == "." {
             break;
