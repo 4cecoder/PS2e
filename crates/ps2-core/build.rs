@@ -3,7 +3,7 @@
 
 /// Hosts each recompiler can generate code for.
 const EE: &[&str] = &["x86_64", "aarch64"];
-const IOP: &[&str] = &["x86_64"];
+const IOP: &[&str] = &["x86_64", "aarch64"];
 const VU1: &[&str] = &["x86_64"];
 
 fn main() {

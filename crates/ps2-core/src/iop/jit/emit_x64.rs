@@ -13,114 +13,14 @@
 //! [`Cpu::pending_load`] therefore only ever holds a load whose delay slot
 //! crosses a block boundary, and a block is never entered with one set.
 
-use std::mem::offset_of;
-
 use dynasm::dynasm;
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, x64::X64Relocation};
 
-use super::super::Cpu;
 use super::helpers as h;
-use crate::bus::Bus;
+pub use super::shared::{BranchKind, Emitted, State};
+use super::shared::*;
 
 pub type Ops = VecAssembler<X64Relocation>;
-
-const STATUS: u32 = 12;
-const STATUS_ISC: i32 = 1 << 16;
-
-#[inline]
-fn gpr(i: u32) -> i32 {
-    (offset_of!(Cpu, gpr) + i as usize * 4) as i32
-}
-fn cop0(i: u32) -> i32 {
-    (offset_of!(Cpu, cop0) + i as usize * 4) as i32
-}
-fn hi_off() -> i32 {
-    offset_of!(Cpu, hi) as i32
-}
-fn lo_off() -> i32 {
-    offset_of!(Cpu, lo) as i32
-}
-pub fn pc_off() -> i32 {
-    offset_of!(Cpu, pc) as i32
-}
-pub fn next_pc_off() -> i32 {
-    offset_of!(Cpu, next_pc) as i32
-}
-pub fn current_pc_off() -> i32 {
-    offset_of!(Cpu, current_pc) as i32
-}
-pub fn idle_off() -> i32 {
-    offset_of!(Cpu, idle) as i32
-}
-fn next_is_delay_off() -> i32 {
-    offset_of!(Cpu, next_is_delay) as i32
-}
-fn chain_start_off() -> i32 {
-    offset_of!(Bus, iop_chain_start) as i32
-}
-fn now_off() -> i32 {
-    offset_of!(Bus, now) as i32
-}
-fn ram_ptr_off() -> i32 {
-    offset_of!(Bus, iop_ram_ptr) as i32
-}
-fn code_pages_ptr_off() -> i32 {
-    offset_of!(Bus, iop_code_pages_ptr) as i32
-}
-
-/// What a decoded instruction turned into.
-pub enum Emitted {
-    /// Translated; control falls through to the next instruction.
-    Plain,
-    /// Not translated: the caller emits the interpreter call.
-    Interp,
-    /// A branch or jump; the caller emits the delay slot and then
-    /// [`emit_branch_end`].
-    Branch(BranchKind),
-}
-
-#[derive(Clone, Copy)]
-pub enum BranchKind {
-    /// Unconditional, to a constant target.
-    Jump(u32),
-    /// Unconditional, to the address in r13d.
-    JumpReg,
-    /// Taken when r13d != 0, to a constant target.
-    Cond(u32),
-}
-
-/// Translation state carried across the instructions of one block.
-pub struct State {
-    /// Register whose load result waits in r14d for the next instruction to
-    /// retire. `None` between blocks.
-    pub pend: Option<u32>,
-    /// Instructions emitted in this block so far; r15d plus this is the
-    /// chain's retired count at the instruction being translated.
-    pub local: u32,
-    /// Exits taken when a bus access left IOP RAM.
-    pub mem_exits: Vec<MemExit>,
-    /// Set when a delay slot's own bus access may end the block, so its
-    /// branch must not take a link.
-    pub no_link: Option<DynamicLabel>,
-}
-
-/// A block exit forced by an access outside IOP RAM.
-pub struct MemExit {
-    pub label: DynamicLabel,
-    /// Where execution resumes; the instruction that diverted has retired.
-    pub pc: u32,
-    /// Address of that instruction.
-    pub last: u32,
-    /// Load still in flight there, to hand back to the interpreter.
-    pub pend: Option<u32>,
-    pub retired: u32,
-}
-
-impl State {
-    pub fn new() -> Self {
-        Self { pend: None, local: 0, mem_exits: Vec::new(), no_link: None }
-    }
-}
 
 // --- small building blocks ------------------------------------------------
 
@@ -772,4 +672,105 @@ pub fn emit_branch_end(
             }
         }
     }
+}
+
+// --- block frame ----------------------------------------------------------
+
+/// Save callee-saved registers, keep the stack 16-aligned with 32 bytes of
+/// shadow space (Windows needs it, SysV does not mind); rbx = cpu, r12 =
+/// bus, r15 = instructions retired so far, ebp = the chain's budget, which
+/// every block entry tests its own length against. Nothing can cut that
+/// budget once the chain is running — everything that could schedule an
+/// event ends the block instead — so it lives in a register rather than
+/// being re-read from the bus, which is worth 7% on its own.
+pub fn prologue(ops: &mut Ops) {
+    dynasm!(ops
+        ; .arch x64
+        ; push rbx
+        ; push rbp
+        ; push r12
+        ; push r13
+        ; push r14
+        ; push r15
+        ; sub rsp, 40
+    );
+    #[cfg(windows)]
+    dynasm!(ops
+        ; .arch x64
+        ; mov rbx, rcx
+        ; mov r12, rdx
+        ; mov ebp, r8d
+    );
+    #[cfg(not(windows))]
+    dynasm!(ops
+        ; .arch x64
+        ; mov rbx, rdi
+        ; mov r12, rsi
+        ; mov ebp, edx
+    );
+    dynasm!(ops ; .arch x64 ; xor r15d, r15d);
+}
+
+pub fn epilogue(ops: &mut Ops) {
+    dynasm!(ops
+        ; .arch x64
+        ; ->epilogue:
+        ; add rsp, 40
+        ; pop r15
+        ; pop r14
+        ; pop r13
+        ; pop r12
+        ; pop rbp
+        ; pop rbx
+        ; ret
+    );
+}
+
+/// Start of a block's body: leave to `budget_exit` unless the whole block of
+/// `len` instructions still fits in what the chain may retire.
+pub fn entry(ops: &mut Ops, len: u32, budget_exit: DynamicLabel) {
+    dynasm!(ops
+        ; .arch x64
+        ; lea eax, [r15 + len as i32]
+        ; cmp eax, ebp
+        ; ja =>budget_exit
+    );
+}
+
+/// Where [`entry`] leaves to: `pc` has not run yet.
+pub fn budget_exit(ops: &mut Ops, label: DynamicLabel, pc: u32) {
+    dynasm!(ops
+        ; .arch x64
+        ; =>label
+        ; mov DWORD [rbx + pc_off()], pc as i32
+        ; mov DWORD [rbx + next_pc_off()], pc.wrapping_add(4) as i32
+        ; mov eax, r15d
+        ; jmp ->epilogue
+    );
+}
+
+/// Bind `label` here.
+pub fn bind(ops: &mut Ops, label: DynamicLabel) {
+    dynasm!(ops ; .arch x64 ; =>label);
+}
+
+/// After [`call_interp`]: go to `label` when it reported a diversion.
+pub fn jump_if_diverted(ops: &mut Ops, label: DynamicLabel) {
+    dynasm!(ops ; .arch x64 ; test eax, eax ; jnz =>label);
+}
+
+/// Point the `jmp rel32` whose displacement field is at `field` (and whose
+/// next instruction is at `after`) at `target`, or at the slow path behind
+/// it when `None`.
+///
+/// # Safety
+/// `field` must address the displacement of a complete `jmp rel32` in the
+/// arena, and no thread may be executing that jump.
+pub unsafe fn patch_link(field: usize, after: usize, target: Option<u64>) {
+    let rel = match target {
+        Some(t) => (t as i64 - after as i64) as i32,
+        None => 0,
+    };
+    // SAFETY: the arena is writable and the field is 4 bytes inside it.
+    unsafe { std::ptr::write_unaligned(field as *mut i32, rel) };
 }

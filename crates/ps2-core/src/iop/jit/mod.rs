@@ -1,4 +1,5 @@
-//! IOP dynamic recompiler (x86-64).
+//! IOP dynamic recompiler. The block cache is here; `emit_x64.rs` and
+//! `emit_a64.rs` each write the machine code for one host.
 //!
 //! Straight-line runs of instructions ("blocks") are translated once and
 //! cached by virtual PC. A block is an `extern "C"` function taking the CPU
@@ -22,18 +23,19 @@
 //! caught by the bus: it flags IOP RAM pages that hold translated code and
 //! reports writes to them (see `Bus::iop_ram_written`).
 
+#[cfg_attr(target_arch = "x86_64", path = "emit_x64.rs")]
+#[cfg_attr(target_arch = "aarch64", path = "emit_a64.rs")]
 mod emit;
 mod helpers;
+mod shared;
 
 use std::collections::HashMap;
 
-use dynasm::dynasm;
-use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, x64::X64Relocation};
+use dynasmrt::{DynamicLabel, DynasmApi};
 
 use super::Cpu;
 use crate::bus::{Bus, IOP_RAM_SIZE};
 use crate::jit_arena::Arena;
-use emit::Ops;
 use helpers as h;
 
 /// Native block entry: (cpu, bus, instruction budget) -> instructions
@@ -62,9 +64,9 @@ struct Slot {
     entry: usize,
 }
 
-/// A `jmp rel32` at a block exit: where its displacement field is, and
-/// where the instruction after it starts (displacements are relative to
-/// that). Zero sends control into the slow path that follows.
+/// A jump at a block exit that is rewritten in place: where its patchable
+/// part is, and where the instruction after it starts. While no block exists
+/// at the target it falls into the slow path that follows.
 #[derive(Clone, Copy)]
 struct Link {
     field: usize,
@@ -75,15 +77,11 @@ impl Link {
     /// Point the jump at `target`, or at the slow path when it is `None`.
     ///
     /// # Safety
-    /// `field` must address the displacement of a complete `jmp rel32` in
-    /// the arena, and no thread may be executing that jump.
+    /// `field` must address the jump this host's emitter recorded in the
+    /// arena, and no thread may be executing that jump.
     unsafe fn patch(self, target: Option<u64>) {
-        let rel = match target {
-            Some(t) => (t as i64 - self.after as i64) as i32,
-            None => 0,
-        };
-        // SAFETY: the arena is writable and the field is 4 bytes inside it.
-        unsafe { std::ptr::write_unaligned(self.field as *mut i32, rel) };
+        // SAFETY: forwarded; the emitter knows how its jump is laid out.
+        unsafe { emit::patch_link(self.field, self.after, target) };
     }
 }
 
@@ -305,18 +303,13 @@ impl Jit {
         // be known before its first instruction is emitted.
         let len = scan(bus, pc);
         let base = self.arena.next_addr();
-        let mut ops = Ops::new(base);
-        emit_prologue(&mut ops);
+        let mut ops = emit::Ops::new(base);
+        emit::prologue(&mut ops);
         // Body: linked jumps land here, past the budget test only when the
         // whole block still fits in what the chain may retire.
         let body_off = ops.offset().0;
         let budget_exit = ops.new_dynamic_label();
-        dynasm!(ops
-            ; .arch x64
-            ; lea eax, [r15 + len as i32]
-            ; cmp eax, ebp
-            ; ja =>budget_exit
-        );
+        emit::entry(&mut ops, len, budget_exit);
         let mut exits = emit::Exits::default();
         let mut st = emit::State::new();
         // (label, instructions retired) for interpreter calls that diverted.
@@ -372,7 +365,7 @@ impl Jit {
                     // An exception raised in the delay slot has set pc to
                     // its vector; the branch must not write over it.
                     let l = ops.new_dynamic_label();
-                    dynasm!(ops ; .arch x64 ; test eax, eax ; jnz =>l);
+                    emit::jump_if_diverted(&mut ops, l);
                     interp_exits.push((l, count));
                 }
                 let fallthrough = ds_addr.wrapping_add(4);
@@ -383,17 +376,17 @@ impl Jit {
                 // unmasks is tested before the next instruction runs.
                 let link = st.pend.is_none() && !ends_block(ds);
                 if link {
-                    let end = |ops: &mut Ops, exits: &mut emit::Exits, link| {
+                    let end = |ops: &mut emit::Ops, exits: &mut emit::Exits, link| {
                         emit::emit_branch_end(ops, exits, kind, fallthrough, count, ds_addr, link);
                     };
                     end(&mut ops, &mut exits, true);
                     if let Some(l) = st.no_link {
-                        dynasm!(ops ; .arch x64 ; =>l);
+                        emit::bind(&mut ops, l);
                         end(&mut ops, &mut exits, false);
                     }
                 } else {
                     if let Some(l) = st.no_link {
-                        dynasm!(ops ; .arch x64 ; =>l);
+                        emit::bind(&mut ops, l);
                     }
                     emit::spill_pend(&mut ops, st.pend);
                     emit::emit_branch_end(
@@ -413,7 +406,7 @@ impl Jit {
                     break;
                 }
                 let l = ops.new_dynamic_label();
-                dynasm!(ops ; .arch x64 ; test eax, eax ; jnz =>l);
+                emit::jump_if_diverted(&mut ops, l);
                 interp_exits.push((l, count + 1));
             }
             st.local += 1;
@@ -432,23 +425,16 @@ impl Jit {
         }
         debug_assert_eq!(count, len, "scan and emit disagreed at {pc:#010x}");
         for (label, retired) in interp_exits {
-            dynasm!(ops ; .arch x64 ; =>label);
+            emit::bind(&mut ops, label);
             exits.to_stored(&mut ops, retired);
         }
         for e in std::mem::take(&mut st.mem_exits) {
-            dynasm!(ops ; .arch x64 ; =>e.label);
+            emit::bind(&mut ops, e.label);
             emit::spill_pend(&mut ops, e.pend);
             exits.to_unlinked(&mut ops, e.pc, e.retired, e.last);
         }
-        dynasm!(ops
-            ; .arch x64
-            ; =>budget_exit
-            ; mov DWORD [rbx + emit::pc_off()], pc as i32
-            ; mov DWORD [rbx + emit::next_pc_off()], pc.wrapping_add(4) as i32
-            ; mov eax, r15d
-            ; jmp ->epilogue
-        );
-        emit_epilogue(&mut ops);
+        emit::budget_exit(&mut ops, budget_exit, pc);
+        emit::epilogue(&mut ops);
         let links = exits.links;
 
         let code = ops.finalize().expect("dynasm assembly failed");
@@ -574,58 +560,6 @@ fn is_idle_loop(addr: u32, instr: u32, delay_slot: u32) -> bool {
     instr >> 26 == 0x02
         && delay_slot == 0
         && (addr.wrapping_add(4) & 0xF000_0000) | ((instr & 0x03FF_FFFF) << 2) == addr
-}
-
-// --- x86-64 emission ------------------------------------------------------
-
-/// Save callee-saved registers, keep the stack 16-aligned with 32 bytes of
-/// shadow space (Windows needs it, SysV does not mind); rbx = cpu, r12 =
-/// bus, r15 = instructions retired so far, ebp = the chain's budget, which
-/// every block entry tests its own length against. Nothing can cut that
-/// budget once the chain is running — everything that could schedule an
-/// event ends the block instead — so it lives in a register rather than
-/// being re-read from the bus, which is worth 7% on its own.
-fn emit_prologue(ops: &mut VecAssembler<X64Relocation>) {
-    dynasm!(ops
-        ; .arch x64
-        ; push rbx
-        ; push rbp
-        ; push r12
-        ; push r13
-        ; push r14
-        ; push r15
-        ; sub rsp, 40
-    );
-    #[cfg(windows)]
-    dynasm!(ops
-        ; .arch x64
-        ; mov rbx, rcx
-        ; mov r12, rdx
-        ; mov ebp, r8d
-    );
-    #[cfg(not(windows))]
-    dynasm!(ops
-        ; .arch x64
-        ; mov rbx, rdi
-        ; mov r12, rsi
-        ; mov ebp, edx
-    );
-    dynasm!(ops ; .arch x64 ; xor r15d, r15d);
-}
-
-fn emit_epilogue(ops: &mut VecAssembler<X64Relocation>) {
-    dynasm!(ops
-        ; .arch x64
-        ; ->epilogue:
-        ; add rsp, 40
-        ; pop r15
-        ; pop r14
-        ; pop r13
-        ; pop r12
-        ; pop rbp
-        ; pop rbx
-        ; ret
-    );
 }
 
 #[cfg(test)]
