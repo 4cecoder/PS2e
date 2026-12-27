@@ -489,6 +489,7 @@ impl Rows {
         (self.lane as i32 - (self.start >> BAND)).rem_euclid(self.lanes as i32)
     }
 
+    #[cfg(feature = "threads")]
     #[inline(always)]
     fn is_empty(self) -> bool {
         self.start >= self.end || (self.start >> BAND) + self.skip() > (self.end - 1) >> BAND
@@ -600,6 +601,7 @@ impl ClutPool {
 }
 
 /// Pixels a batch must cover before its flush is split across threads.
+#[cfg(feature = "threads")]
 pub(super) const PARALLEL_MIN_PIXELS: i64 = 4096;
 /// Bands (tasks) the deinterlacer cuts a frame into.
 pub(super) const PARALLEL_BANDS: usize = 14;
