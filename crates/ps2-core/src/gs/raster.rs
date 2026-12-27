@@ -17,7 +17,11 @@
 //! its *own* target runs inline, since it would otherwise depend on thread
 //! timing.
 
+#[cfg(feature = "threads")]
+use super::lanes::{LANES, LanePool};
 use super::*;
+use std::cell::UnsafeCell;
+use std::sync::Arc;
 
 /// Sprite-row bilinear weight classes, pixels each: nearest, copy (both
 /// weights 0), constant-wx row, constant 2-tap vertical, constant 4-tap,
@@ -127,6 +131,13 @@ impl<const N: usize> Planes<N> {
         let area = area as i128;
         let mut p = Planes { origin: [0; N], dx: [0; N], dy: [0; N] };
         for i in 0..N {
+            // The same value at every vertex, as flat colours, fog and unused
+            // coordinates are: the edge functions sum to the area and their
+            // steps to zero, so the divides below would give just this.
+            if va[0][i] == va[1][i] && va[0][i] == va[2][i] {
+                p.origin[i] = va[0][i] << FRAC;
+                continue;
+            }
             p.origin[i] = fixed_div(sum(w, i), area);
             p.dx[i] = fixed_div(sum(ex, i), area);
             p.dy[i] = fixed_div(sum(ey, i), area);
@@ -415,12 +426,13 @@ pub(super) struct SoftRaster {
     /// memory stays the source of truth for everything the emulated
     /// software can observe.
     overlay: Option<Canvas>,
-    /// Scratch for the GS thread and for the worker-pool bands (empty
-    /// pool = never split).
+    /// Scratch for the GS thread.
     #[serde(skip)]
     scratch: Scratch,
-    #[serde(skip, default = "lane_pool")]
-    pub(super) pool: Vec<Scratch>,
+    /// Drawing threads, started by the first batch worth splitting.
+    #[cfg(feature = "threads")]
+    #[serde(skip)]
+    lanes: Option<LanePool>,
     /// Decoded primitives queued for one parallel pass.
     #[serde(skip)]
     batch: Batch,
@@ -442,7 +454,8 @@ impl Default for SoftRaster {
         Self {
             overlay: None,
             scratch: Scratch::default(),
-            pool: lane_pool(),
+            #[cfg(feature = "threads")]
+            lanes: None,
             batch: Batch::default(),
             clut: ClutPool::default(),
             generic_only: false,
@@ -450,18 +463,8 @@ impl Default for SoftRaster {
     }
 }
 
-/// Per-lane scratch, as a fresh rasterizer builds it (a state load
-/// restores it rather than carrying it).
-fn lane_pool() -> Vec<Scratch> {
-    if cfg!(feature = "threads") {
-        (0..PARALLEL_LANES).map(|_| Scratch::default()).collect()
-    } else {
-        Vec::new()
-    }
-}
-
-/// Rows a task handles: `py` in `start..end` with `(py >> 1) % lanes ==
-/// lane` — two-row bands so a 32-bit column pair never straddles tasks.
+/// Rows a task handles: the bands of [`BAND`] rows in `start..end` whose
+/// number is `lane` modulo `lanes`.
 #[derive(Clone, Copy)]
 struct Rows {
     start: i32,
@@ -470,12 +473,36 @@ struct Rows {
     lanes: usize,
 }
 
+/// Rows per band, as a shift. Even, so that a 32-bit column pair never
+/// straddles tasks. Most triangles of a scene are a few rows tall: at eight
+/// rows they mostly belong to one lane, and the others skip them.
+const BAND: i32 = 3;
+
 impl Rows {
     fn all(start: i32, end: i32) -> Self {
         Self { start, end, lane: 0, lanes: 1 }
     }
+
+    /// Rows the lane skips before its first band, in bands.
+    #[inline(always)]
+    fn skip(self) -> i32 {
+        (self.lane as i32 - (self.start >> BAND)).rem_euclid(self.lanes as i32)
+    }
+
+    #[inline(always)]
+    fn is_empty(self) -> bool {
+        self.start >= self.end || (self.start >> BAND) + self.skip() > (self.end - 1) >> BAND
+    }
+
+    fn has(self, py: i32) -> bool {
+        (self.start..self.end).contains(&py) && (py >> BAND).rem_euclid(self.lanes as i32) == self.lane as i32
+    }
+
     fn iter(self) -> impl Iterator<Item = i32> {
-        (self.start..self.end).filter(move |py| self.lanes == 1 || ((py >> 1) as usize) % self.lanes == self.lane)
+        let first = (self.start >> BAND) + self.skip();
+        (first..=(self.end - 1) >> BAND)
+            .step_by(self.lanes)
+            .flat_map(move |b| (b << BAND).max(self.start)..((b + 1) << BAND).min(self.end))
     }
 }
 
@@ -487,11 +514,36 @@ impl Rows {
 pub(super) struct ClutPool {
     /// `SLOTS` blocks of 512 entries. 512 because a 4-bit texture's CSA
     /// selects a 16-entry window anywhere in the CLUT.
-    data: Vec<u32>,
+    data: Arc<ClutMem>,
     /// Lookup key per block, or `u64::MAX` for one that may not be reused
     /// (its palette's memory has changed since it was decoded).
     keys: Vec<u64>,
     used: usize,
+}
+
+/// Palette memory the drawing threads read while the GS thread fills blocks
+/// no submitted primitive refers to yet.
+struct ClutMem(Box<[UnsafeCell<u32>]>);
+
+// SAFETY: a block is written before the primitives that use it are
+// submitted, and not again until they are drawn.
+unsafe impl Send for ClutMem {}
+unsafe impl Sync for ClutMem {}
+
+impl ClutMem {
+    /// The block starting at `off`, as the pixel paths index it.
+    #[inline(always)]
+    fn block(&self, off: usize) -> &[u32] {
+        let b = &self.0[off..off + CLUT_ENTRIES];
+        // SAFETY: `UnsafeCell<u32>` has the layout of `u32`; see above for
+        // why nothing writes the block meanwhile.
+        unsafe { &*(std::ptr::from_ref(b) as *const [u32]) }
+    }
+
+    fn set(&self, i: usize, v: u32) {
+        // SAFETY: only the GS thread writes, to a block not yet in use.
+        unsafe { *self.0[i].get() = v }
+    }
 }
 
 /// Blocks a single batch may use before it has to be drawn. A mission frame
@@ -502,7 +554,8 @@ const CLUT_ENTRIES: usize = 512;
 impl Default for ClutPool {
     fn default() -> Self {
         Self {
-            data: vec![0; CLUT_SLOTS * CLUT_ENTRIES],
+            #[allow(clippy::arc_with_non_send_sync)]
+            data: Arc::new(ClutMem((0..CLUT_SLOTS * CLUT_ENTRIES).map(|_| UnsafeCell::new(0)).collect())),
             keys: vec![u64::MAX; CLUT_SLOTS],
             used: 0,
         }
@@ -513,7 +566,7 @@ impl ClutPool {
     /// The block starting at `off`, as the pixel paths index it.
     #[inline(always)]
     fn block(&self, off: usize) -> &[u32] {
-        &self.data[off..off + CLUT_ENTRIES]
+        self.data.block(off)
     }
 
     /// Forget every block. Only while no primitive refers to one: not in a
@@ -548,10 +601,13 @@ impl ClutPool {
 
 /// Pixels a batch must cover before its flush is split across threads.
 pub(super) const PARALLEL_MIN_PIXELS: i64 = 4096;
-/// Bands (tasks) a flush is cut into.
-pub(super) const PARALLEL_LANES: usize = 14;
-/// Pixel estimate that triggers a batch flush on its own.
-const BATCH_MAX_PIXELS: i64 = 1 << 20;
+/// Bands (tasks) the deinterlacer cuts a frame into.
+pub(super) const PARALLEL_BANDS: usize = 14;
+/// Queued pixels, or primitives, that are handed to the drawing threads
+/// without waiting for more. Small enough that they start early in a batch,
+/// large enough that handing over costs little per primitive.
+const CHUNK_PIXELS: i64 = 16 << 10;
+const CHUNK_PRIMS: usize = 128;
 
 /// A primitive as the vertex kick hands it over: vertices only, before any
 /// rasterizer setup.
@@ -589,6 +645,34 @@ struct Queued {
     end: i32,
     /// Internal-2x twin: drawn into the overlay canvas in 2x coordinates.
     hi: bool,
+}
+
+/// Primitives on their way to the drawing threads, and what they need.
+#[cfg(feature = "threads")]
+#[derive(Default)]
+pub(super) struct Chunk {
+    queued: Vec<Queued>,
+    /// Row range of each, apart from the rest so that a lane passes over a
+    /// primitive outside its rows without loading it.
+    rows: Vec<(i32, i32)>,
+    canvas: Option<Canvas>,
+    overlay: Option<Canvas>,
+    clut: Option<Arc<ClutMem>>,
+}
+
+/// Draw a chunk's primitives, in order, for the rows of one lane.
+#[cfg(feature = "threads")]
+pub(super) fn draw_chunk(c: &Chunk, lane: usize, scratch: &mut Scratch) {
+    let (Some(canvas), Some(clut)) = (&c.canvas, &c.clut) else { return };
+    for (item, &(start, end)) in c.queued.iter().zip(&c.rows) {
+        let rows = Rows { start, end, lane, lanes: LANES };
+        if rows.is_empty() {
+            continue;
+        }
+        let fb = if item.hi { c.overlay.as_ref().unwrap_or(canvas) } else { canvas };
+        let mut p = Painter { canvas: fb, tex: canvas, clut: clut.block(item.pipe.clut_off as usize), pipe: &item.pipe, scratch };
+        SoftRaster::run_prim(&mut p, &item.prim, rows);
+    }
 }
 
 /// Primitives decoded and queued for one parallel rasterization pass.
@@ -706,12 +790,36 @@ struct TriGeom {
     w2: i64,
     dx: [i64; 3],
     dy: [i64; 3],
+    area: i64,
+    v: [Vertex; 3],
+}
+
+/// What a triangle's attributes are at each pixel. Worked out by the lanes
+/// that draw some of the triangle: the divides are the larger part of its
+/// setup, and the GS thread is the one every lane waits for.
+struct TriPlanes {
     /// R, G, B, A, F, Z and UV in fixed point.
     planes: Planes,
     /// S, T and Q in fixed point over their [`quant`] exponents `stq_exp`
     /// (zero unless the triangle addresses by STQ).
     stq: Planes<3>,
     stq_exp: [i32; 3],
+}
+
+impl TriGeom {
+    fn planes(&self, pipe: &PixelPipe) -> TriPlanes {
+        let [a, b, c] = &self.v;
+        let (area, w, dx, dy) = (self.area, [self.w0, self.w1, self.w2], self.dx, self.dy);
+        let (stq, stq_exp) = if pipe.tme && !pipe.fst {
+            let ([s0, s1, s2], es) = quant([a.s, b.s, c.s]);
+            let ([t0, t1, t2], et) = quant([a.t, b.t, c.t]);
+            let ([q0, q1, q2], eq) = quant([a.q, b.q, c.q]);
+            (Planes::tri([[s0, t0, q0], [s1, t1, q1], [s2, t2, q2]], area, w, dx, dy), [es, et, eq])
+        } else {
+            (Planes { origin: [0; 3], dx: [0; 3], dy: [0; 3] }, [0; 3])
+        };
+        TriPlanes { planes: Planes::tri([a, b, c].map(plane_attrs), area, w, dx, dy), stq, stq_exp }
+    }
 }
 
 impl Gs {
@@ -1256,14 +1364,6 @@ impl SoftRaster {
         let w = [edge(b.x, b.y, c.x, c.y, sx0, sy0), edge(c.x, c.y, a.x, a.y, sx0, sy0), edge(a.x, a.y, b.x, b.y, sx0, sy0)];
         let dx = [-(c.y - b.y) as i64 * 16, -(a.y - c.y) as i64 * 16, -(b.y - a.y) as i64 * 16];
         let dy = [(c.x - b.x) as i64 * 16, (a.x - c.x) as i64 * 16, (b.x - a.x) as i64 * 16];
-        let (stq, stq_exp) = if pipe.tme && !pipe.fst {
-            let ([s0, s1, s2], es) = quant([a.s, b.s, c.s]);
-            let ([t0, t1, t2], et) = quant([a.t, b.t, c.t]);
-            let ([q0, q1, q2], eq) = quant([a.q, b.q, c.q]);
-            (Planes::tri([[s0, t0, q0], [s1, t1, q1], [s2, t2, q2]], area, w, dx, dy), [es, et, eq])
-        } else {
-            (Planes { origin: [0; 3], dx: [0; 3], dy: [0; 3] }, [0; 3])
-        };
         let geom = TriGeom {
             minx,
             maxx,
@@ -1273,9 +1373,8 @@ impl SoftRaster {
             w2: w[2],
             dx,
             dy,
-            planes: Planes::tri([&a, &b, &c].map(plane_attrs), area, w, dx, dy),
-            stq,
-            stq_exp,
+            area,
+            v: [a, b, c],
         };
         let th = pipe.tex.th as f32;
         let tex_v = if pipe.fst {
@@ -1292,9 +1391,13 @@ impl SoftRaster {
 
     /// Fold the main scratch's counters into the statistics.
     fn merge_scratch(&mut self, host: &mut Host) {
-        *host.pixels_shaded += std::mem::take(&mut self.scratch.pixels);
-        for (h, s) in host.tex_psm_hist.iter_mut().zip(self.scratch.tex_samples.iter_mut()) {
-            *h += std::mem::take(s);
+        Self::count_scratch(host, &mut self.scratch);
+    }
+
+    fn count_scratch(host: &mut Host, s: &mut Scratch) {
+        *host.pixels_shaded += std::mem::take(&mut s.pixels);
+        for (h, n) in host.tex_psm_hist.iter_mut().zip(s.tex_samples.iter_mut()) {
+            *h += std::mem::take(n);
         }
     }
 
@@ -1318,7 +1421,8 @@ impl SoftRaster {
     /// Whether an upload to this rectangle of a buffer overwrites memory
     /// the queue still reads or writes (conservative).
     pub(super) fn upload_conflicts(&self, bp: u32, bw: u32, psm: u32, (x, y): (u32, u32), (w, h): (u32, u32)) -> bool {
-        if self.batch.queued.is_empty() || w == 0 || h == 0 {
+        // Primitives handed over but not drawn yet have left the queue.
+        if (self.batch.writes.is_empty() && self.batch.reads.is_empty()) || w == 0 || h == 0 {
             return false;
         }
         let (page_rows, stride) = Self::tex_page_geom(psm, bw);
@@ -1422,9 +1526,7 @@ impl SoftRaster {
         }
         self.batch.px += px;
         self.batch.queued.push(Queued { pipe, prim, start, end, hi: false });
-        if self.batch.px >= BATCH_MAX_PIXELS {
-            self.flush_batch(host);
-        }
+        self.queued_more(host);
         true
     }
 
@@ -1434,9 +1536,7 @@ impl SoftRaster {
     fn enqueue_hi(&mut self, host: &mut Host, pipe: PixelPipe, prim: Prim, start: i32, end: i32, px: i64) {
         self.batch.px += px;
         self.batch.queued.push(Queued { pipe, prim, start, end, hi: true });
-        if self.batch.px >= BATCH_MAX_PIXELS {
-            self.flush_batch(host);
-        }
+        self.queued_more(host);
     }
 
     /// Internal-2x: the drawing environment re-addressed in the overlay's
@@ -1507,61 +1607,26 @@ impl SoftRaster {
         }
     }
 
-    /// Rasterize the queued primitives: across the worker pool in two-row
-    /// bands when there is enough work, else serially. Each lane replays
-    /// the whole queue in order restricted to its own rows. That matches
-    /// the serial answer only because `enqueue` refuses to queue a
-    /// primitive whose reads or writes cross another queued primitive's: a
-    /// lane reaches a later primitive's write long before another lane
-    /// reaches an earlier primitive's read of the same memory.
+    /// Draw everything queued and forget what it read and wrote. A batch
+    /// too small to share out is drawn here.
     fn flush_batch(&mut self, host: &mut Host) {
+        #[cfg(feature = "threads")]
+        if self.batch.px >= PARALLEL_MIN_PIXELS || self.lanes.as_ref().is_some_and(|l| l.waiting()) {
+            self.submit(host);
+            let _p = crate::prof::scope(crate::prof::Slot::GsJoin);
+            if let Some(l) = &mut self.lanes {
+                l.join(|s| Self::count_scratch(host, s));
+            }
+            self.batch.writes.clear();
+            self.batch.reads.clear();
+            self.clut.forget_keys();
+            return;
+        }
         if self.batch.queued.is_empty() {
             return;
         }
-        // A primitive queued after a recorded CLUT load may write the
-        // memory that load reads; the load came first, so read it now.
-        if host.clut_unit.pending() && self.batch.writes.iter().any(|w| host.clut_unit.pending_in(&(w.start..w.end))) {
-            Self::materialise_clut(host);
-        }
-        let queued = std::mem::take(&mut self.batch.queued);
-        let px = std::mem::take(&mut self.batch.px);
-        self.batch.writes.clear();
-        self.batch.reads.clear();
-        #[cfg(feature = "threads")]
-        if px >= PARALLEL_MIN_PIXELS && self.pool.len() >= PARALLEL_LANES {
-            *host.prims_split += queued.len() as u64;
-            let canvas = host.canvas;
-            let overlay = self.overlay.as_ref();
-            let clut = &self.clut;
-            let q = &queued;
-            let _p = crate::prof::scope(crate::prof::Slot::GsJoin);
-            rayon::scope(|s| {
-                for (lane, scratch) in self.pool.iter_mut().take(PARALLEL_LANES).enumerate() {
-                    s.spawn(move |_| {
-                        for item in q {
-                            let fb = if item.hi { overlay.unwrap_or(canvas) } else { canvas };
-                            let mut p = Painter { canvas: fb, tex: canvas, clut: clut.block(item.pipe.clut_off as usize), pipe: &item.pipe, scratch };
-                            let rows = Rows { start: item.start, end: item.end, lane, lanes: PARALLEL_LANES };
-                            Self::run_prim(&mut p, &item.prim, rows);
-                        }
-                    });
-                }
-            });
-            for s in self.pool.iter_mut() {
-                *host.pixels_shaded += std::mem::take(&mut s.pixels);
-                for (h, n) in host.tex_psm_hist.iter_mut().zip(s.tex_samples.iter_mut()) {
-                    *h += std::mem::take(n);
-                }
-            }
-            self.clut.forget_keys();
-            self.batch.queued = {
-                let mut v = queued;
-                v.clear();
-                v
-            };
-            return;
-        }
-        let _ = px;
+        self.settle_clut(host);
+        let mut queued = std::mem::take(&mut self.batch.queued);
         for item in &queued {
             let fb = if item.hi { self.overlay.as_ref().unwrap_or(host.canvas) } else { host.canvas };
             let mut p = Painter {
@@ -1574,12 +1639,59 @@ impl SoftRaster {
             Self::run_prim(&mut p, &item.prim, Rows::all(item.start, item.end));
         }
         self.merge_scratch(host);
+        queued.clear();
+        self.batch.queued = queued;
+        self.batch.px = 0;
+        self.batch.writes.clear();
+        self.batch.reads.clear();
         self.clut.forget_keys();
-        self.batch.queued = {
-            let mut v = queued;
-            v.clear();
-            v
-        };
+    }
+
+    /// Hand the queue to the drawing threads without waiting for them. What
+    /// it reads and writes stays noted until [`SoftRaster::flush_batch`]:
+    /// each lane replays the primitives in order for its own rows, and that
+    /// matches the serial answer only because [`SoftRaster::enqueue`] waits
+    /// before a primitive whose reads or writes cross another's. A lane
+    /// reaches a later primitive's write long before another lane reaches
+    /// an earlier primitive's read of the same memory.
+    #[cfg(feature = "threads")]
+    fn submit(&mut self, host: &mut Host) {
+        if self.batch.queued.is_empty() {
+            return;
+        }
+        self.settle_clut(host);
+        *host.prims_split += self.batch.queued.len() as u64;
+        self.batch.px = 0;
+        let (queued, overlay, clut) = (&mut self.batch.queued, &self.overlay, &self.clut.data);
+        self.lanes.get_or_insert_with(LanePool::new).submit(|c| {
+            c.queued.clear();
+            std::mem::swap(&mut c.queued, queued);
+            c.rows.clear();
+            c.rows.extend(c.queued.iter().map(|q| (q.start, q.end)));
+            c.canvas = Some(host.canvas.alias());
+            c.overlay = overlay.as_ref().map(Canvas::alias);
+            c.clut = Some(clut.clone());
+        });
+    }
+
+    /// Hand over the queue if it has grown enough to be worth it.
+    #[inline]
+    fn queued_more(&mut self, host: &mut Host) {
+        if self.batch.px < CHUNK_PIXELS && self.batch.queued.len() < CHUNK_PRIMS {
+            return;
+        }
+        #[cfg(feature = "threads")]
+        self.submit(host);
+        #[cfg(not(feature = "threads"))]
+        self.flush_batch(host);
+    }
+
+    /// A primitive queued after a recorded CLUT load may write the memory
+    /// that load reads; the load came first, so read it now.
+    fn settle_clut(&self, host: &mut Host) {
+        if host.clut_unit.pending() && self.batch.writes.iter().any(|w| host.clut_unit.pending_in(&(w.start..w.end))) {
+            Self::materialise_clut(host);
+        }
     }
 
     /// A TEX0/TEX2 write: record the CLUT load its CLD asks for.
@@ -1645,7 +1757,7 @@ impl SoftRaster {
                 clut::Source::Load(l) => clut_raw(host.canvas, &l, e as u32),
                 _ => host.clut_unit.entry(view.cpsm, e),
             };
-            self.clut.data[off + e] = if view.cpsm == 0 { raw } else { expand16(raw as u16, ti.texa) };
+            self.clut.data.set(off + e, if view.cpsm == 0 { raw } else { expand16(raw as u16, ti.texa) });
         }
         off as u32
     }
@@ -1827,7 +1939,7 @@ impl Painter<'_> {
             if px < pipe.scx0 || px > pipe.scx1 || py < pipe.scy0 || py > pipe.scy1 {
                 continue;
             }
-            if rows.lanes > 1 && ((py >> 1) as usize) % rows.lanes != rows.lane {
+            if rows.lanes > 1 && !rows.has(py) {
                 continue;
             }
             let mut acc = start;
@@ -1848,6 +1960,7 @@ impl Painter<'_> {
         let pipe = self.pipe;
         self.scratch.tex_rows[0].key.0 = u64::MAX;
         self.scratch.tex_rows[1].key.0 = u64::MAX;
+        let mut planes = None;
         for py in rows.iter() {
             let k = (py - g.miny) as i64;
             let w = [g.w0 + g.dy[0] * k, g.w1 + g.dy[1] * k, g.w2 + g.dy[2] * k];
@@ -1876,20 +1989,21 @@ impl Painter<'_> {
             if xs > xe {
                 continue;
             }
+            let at = &*planes.get_or_insert_with(|| g.planes(pipe));
             let row = Row::new(pipe, py as u32);
             let n = (xs - g.minx) as i64;
-            let mut acc = g.planes.row(k);
-            plane_step(&mut acc, &g.planes.dx, n);
+            let mut acc = at.planes.row(k);
+            plane_step(&mut acc, &at.planes.dx, n);
             let stq_on = pipe.tme && !pipe.fst;
             let mut uv = if stq_on {
-                let mut stq = g.stq.row(k);
-                plane_step(&mut stq, &g.stq.dx, n);
-                SpanUv::stq(stq, &g.stq.dx, g.stq_exp, (xe - xs) as i64, &pipe.tex)
+                let mut stq = at.stq.row(k);
+                plane_step(&mut stq, &at.stq.dx, n);
+                SpanUv::stq(stq, &at.stq.dx, at.stq_exp, (xe - xs) as i64, &pipe.tex)
             } else {
-                SpanUv::Linear { u: acc[P_U], du: g.planes.dx[P_U], v: acc[P_V], dv: g.planes.dx[P_V] }
+                SpanUv::Linear { u: acc[P_U], du: at.planes.dx[P_U], v: acc[P_V], dv: at.planes.dx[P_V] }
             };
             if pipe.fast_tri {
-                let args = FastTri { row: &row, xs, xe, acc, d: &g.planes.dx, uv };
+                let args = FastTri { row: &row, xs, xe, acc, d: &at.planes.dx, uv };
                 if pipe.fast && self.sprite_like_tri_row(&args) {
                     continue;
                 }
@@ -1917,7 +2031,7 @@ impl Painter<'_> {
             let _p = crate::prof::scope(crate::prof::Slot::GsGeneric);
             for px in xs..=xe {
                 let mut frag = plane_frag(&acc);
-                plane_step(&mut acc, &g.planes.dx, 1);
+                plane_step(&mut acc, &at.planes.dx, 1);
                 // A span that does not address by STQ never pays the divide.
                 if stq_on {
                     (frag.u, frag.v) = uv.uv(&pipe.tex);

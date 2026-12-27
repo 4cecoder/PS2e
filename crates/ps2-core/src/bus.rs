@@ -3165,13 +3165,22 @@ impl Bus {
                 break;
             }
             if self.dma_vif1.qwc > 0 {
-                let q = self.ee_dma_read128(self.dma_vif1.madr);
-                for w in q {
-                    self.vif1
-                        .push_word(&mut self.gs, &mut self.gif, &mut self.vu1, w);
-                }
-                self.dma_vif1.madr = self.dma_vif1.madr.wrapping_add(16);
-                self.dma_vif1.qwc -= 1;
+                let (madr, qwc) = (self.dma_vif1.madr, self.dma_vif1.qwc);
+                let from = (madr & 0x1FFF_FFF0) as usize;
+                let len = qwc as usize * 16;
+                let taken = if madr & 0x8000_0000 == 0 && from + len <= RAM_SIZE {
+                    let Bus { vif1, gs, gif, vu1, ram, .. } = self;
+                    vif1.push_quads(gs, gif, vu1, &ram[from..from + len]) as u32
+                } else {
+                    // The scratchpad wraps, and memory can end.
+                    for w in self.ee_dma_read128(madr) {
+                        self.vif1.push_word(&mut self.gs, &mut self.gif, &mut self.vu1, w);
+                    }
+                    1
+                };
+                guard += taken - 1;
+                self.dma_vif1.madr = madr.wrapping_add(taken * 16);
+                self.dma_vif1.qwc -= taken;
                 self.vif1_check_irq();
                 continue;
             }

@@ -53,7 +53,25 @@ impl Gif {
         self.eop = true;
     }
 
+    /// Feed consecutive quadwords.
+    pub fn process_quads(&mut self, gs: &mut GsFront, data: &[u8]) {
+        let mut quads = data.as_chunks::<16>().0;
+        while let [q, rest @ ..] = quads {
+            if self.nloop > 0 && self.flg >= 2 {
+                let n = (self.nloop as usize).min(quads.len());
+                gs.write_image(quads[..n].as_flattened());
+                self.nloop -= n as u32;
+                quads = &quads[n..];
+                continue;
+            }
+            let v = u128::from_le_bytes(*q);
+            self.process(gs, v as u64, (v >> 64) as u64);
+            quads = rest;
+        }
+    }
+
     /// Feed one quadword from DMA.
+    #[inline]
     pub fn process(&mut self, gs: &mut GsFront, lo: u64, hi: u64) {
         if self.nloop == 0 {
             // GIFtag.

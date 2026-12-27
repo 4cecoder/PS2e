@@ -290,7 +290,10 @@ pub fn spawn(sys: Ps2System, cfg: WorkerConfig, ctx: eframe::egui::Context) -> E
     let sh = shared.clone();
     let join = std::thread::Builder::new()
         .name("emu".into())
-        .spawn(move || Worker::new(sys, cfg, sh, rx, ctx).run())
+        .spawn(move || {
+            ps2_core::thread_priority::raise();
+            Worker::new(sys, cfg, sh, rx, ctx).run()
+        })
         .expect("failed to spawn emulator thread");
     Emu {
         shared,

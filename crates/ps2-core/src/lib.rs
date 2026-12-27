@@ -20,6 +20,7 @@ pub mod sif;
 pub mod spu2;
 pub mod timers;
 pub mod vif;
+pub mod thread_priority;
 pub mod vu1;
 /// VU1 dynamic recompiler (native builds only).
 #[cfg(vu1_jit)]

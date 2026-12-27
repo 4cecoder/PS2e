@@ -8,8 +8,20 @@
 //! else (uploads, scanout, dumps) runs on the GS thread alone.
 
 use super::{VRAM_SIZE, layout};
+use std::sync::Arc;
+
+struct Buf(*mut u8, usize);
+
+impl Drop for Buf {
+    fn drop(&mut self) {
+        // SAFETY: the pointer and length `with_size` got from its box.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.0, self.1)) });
+    }
+}
 
 pub struct Canvas {
+    /// Frees the buffer when the last [`Canvas::alias`] goes.
+    _own: Arc<Buf>,
     ptr: *mut u8,
     /// Buffer size in bytes; a power of two, so `len - 1` wraps addresses.
     len: usize,
@@ -71,7 +83,15 @@ impl Canvas {
     pub fn with_size(len: usize) -> Self {
         debug_assert!(len.is_power_of_two());
         let buf: Box<[u8]> = vec![0u8; len].into_boxed_slice();
-        Self { ptr: Box::into_raw(buf) as *mut u8, len }
+        let ptr = Box::into_raw(buf) as *mut u8;
+        #[allow(clippy::arc_with_non_send_sync)]
+        Self { _own: Arc::new(Buf(ptr, len)), ptr, len }
+    }
+
+    /// Another handle on the same memory, for the drawing threads.
+    #[cfg(feature = "threads")]
+    pub(super) fn alias(&self) -> Self {
+        Self { _own: self._own.clone(), ptr: self.ptr, len: self.len }
     }
 
     /// Address wrap mask (`len - 1`).
@@ -205,12 +225,5 @@ impl Canvas {
         let idx = layout::addr4(bp, bw, x, y);
         let b = self.rd8((idx >> 1) & self.mask());
         if idx & 1 == 0 { b & 0xF } else { b >> 4 }
-    }
-}
-
-impl Drop for Canvas {
-    fn drop(&mut self) {
-        // SAFETY: reconstitutes the Box from `new`.
-        unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr, self.len))) };
     }
 }

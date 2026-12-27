@@ -162,6 +162,20 @@ impl Vif {
     /// padding bytes are dropped when the last write lands (the stream is
     /// word-aligned per unpack).
     fn unpack_drain(&mut self, vu1: &mut Vu1) {
+        let State::Unpack { buf, .. } = &mut self.state else {
+            return;
+        };
+        let mut input = std::mem::take(buf);
+        let used = self.unpack(vu1, &input);
+        if let State::Unpack { buf, .. } = &mut self.state {
+            input.drain(..used);
+            *buf = input;
+        }
+    }
+
+    /// Emit as many UNPACK writes as `buf` has input for, and return the
+    /// bytes they took. The state returns to `Cmd` after the last one.
+    fn unpack(&mut self, vu1: &mut Vu1, buf: &[u8]) -> usize {
         let (mask, mut row, col, stmod) = (self.mask, self.row, self.col, self.stmod);
         let cl = if self.cl == 0 { 256 } else { self.cl };
         let wl = if self.wl == 0 { 256 } else { self.wl };
@@ -173,14 +187,28 @@ impl Vif {
             usn,
             writes_left,
             block_pos,
-            buf,
+            ..
         } = &mut self.state
         else {
-            return;
+            return 0;
         };
         let (vn, vl, masked, usn) = (*vn, *vl, *masked, *usn);
         let esize = (4usize >> vl).max(1);
         let mut pos = 0usize;
+        if vn == 3 && vl == 0 && !masked && stmod == 0 && cl == wl {
+            // V4-32 without gaps: vertex data as it is, the bulk of most
+            // streams. Copied in one piece up to where the address wraps.
+            while *writes_left > 0 && buf.len() - pos >= 16 {
+                let a = *addr & vu1.data_qw_mask;
+                let n = (*writes_left).min(((buf.len() - pos) / 16) as u32).min(vu1.data_qw_mask + 1 - a);
+                let (a, bytes) = (a as usize * 16, n as usize * 16);
+                vu1.data[a..a + bytes].copy_from_slice(&buf[pos..pos + bytes]);
+                pos += bytes;
+                *addr += n;
+                *writes_left -= n;
+                *block_pos = (*block_pos + n) % wl;
+            }
+        }
         while *writes_left > 0 {
             let cycle = (*block_pos).min(3) as usize;
             let row_filled = wl > cl && *block_pos >= cl;
@@ -280,12 +308,12 @@ impl Vif {
                 }
             }
         }
-        buf.drain(..pos);
         if *writes_left == 0 {
             self.state = State::Cmd;
         }
         // Difference mode leaves its running sum in ROW for the next UNPACK.
         self.row = row;
+        pos
     }
 
     /// Feed one 32-bit word of the VIF1 stream.
@@ -295,6 +323,69 @@ impl Vif {
             return;
         }
         self.process_word(gs, gif, vu1, w);
+    }
+
+    /// Feed whole quadwords, as DMA delivers them, and return how many were
+    /// taken: fewer than given when an interrupt stalls the stream. Gives
+    /// what [`Vif::push_word`] gives for every word in turn.
+    pub fn push_quads(&mut self, gs: &mut GsFront, gif: &mut Gif, vu1: &mut Vu1, data: &[u8]) -> usize {
+        let mut pos = 0;
+        while pos < data.len() && !self.stalled_int {
+            let rest = &data[pos..];
+            pos += match &mut self.state {
+                State::Unpack { buf, .. } if buf.is_empty() => {
+                    let used = self.unpack(vu1, rest);
+                    if let State::Unpack { buf, .. } = &mut self.state {
+                        // Part of one vector is left: its other words are in
+                        // the next delivery.
+                        buf.extend_from_slice(&rest[used..]);
+                        rest.len()
+                    } else {
+                        used.next_multiple_of(4)
+                    }
+                }
+                State::Direct { qwords } if self.buf_len == 0 && rest.len() >= 16 => {
+                    let n = (*qwords).min((rest.len() / 16) as u32);
+                    gif.process_quads(gs, &rest[..n as usize * 16]);
+                    *qwords -= n;
+                    if *qwords == 0 {
+                        self.state = State::Cmd;
+                    }
+                    n as usize * 16
+                }
+                State::Mpg { addr, words } => {
+                    let a = *addr & vu1.micro_mask;
+                    let n = (*words as usize * 4).min(rest.len()).min(vu1.micro_mask + 1 - a);
+                    vu1.write_micro(a, &rest[..n]);
+                    *addr = (a + n) & vu1.micro_mask;
+                    *words -= (n / 4) as u32;
+                    if *words == 0 {
+                        self.state = State::Cmd;
+                    }
+                    n
+                }
+                _ => {
+                    self.process_word(gs, gif, vu1, u32::from_le_bytes(rest[..4].try_into().unwrap()));
+                    4
+                }
+            };
+            self.stall_if_done();
+        }
+        // The rest of the quadword a stall falls in has left the DMA.
+        let taken = pos.next_multiple_of(16);
+        self.pending.extend(data[pos..taken].chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())));
+        taken / 16
+    }
+
+    /// The stall starts once the VIFcode carrying the `I` bit has finished,
+    /// data words included.
+    #[inline]
+    fn stall_if_done(&mut self) {
+        if self.irq_pending && matches!(self.state, State::Cmd) {
+            self.irq_pending = false;
+            self.stalled_int = true;
+            self.irq_edge = true;
+        }
     }
 
     fn process_word(&mut self, gs: &mut GsFront, gif: &mut Gif, vu1: &mut Vu1, w: u32) {
@@ -349,13 +440,7 @@ impl Vif {
                 }
             }
         }
-        // The stall starts once the VIFcode carrying the `I` bit has
-        // finished, data words included.
-        if self.irq_pending && matches!(self.state, State::Cmd) {
-            self.irq_pending = false;
-            self.stalled_int = true;
-            self.irq_edge = true;
-        }
+        self.stall_if_done();
     }
 
     fn command(&mut self, gs: &mut GsFront, gif: &mut Gif, vu1: &mut Vu1, w: u32) {
@@ -767,6 +852,78 @@ mod tests {
         r.feed(&[0x0500_0003, 0x6C01_0000, 1, 2, 3, 4]);
         assert_eq!(vu_qword(&r, 0), [1, 2, 3, 4]);
         assert_eq!(r.vif.row, [1, 2, 3, 4]);
+    }
+
+    /// Streams delivered in pieces of any number of quadwords leave the same
+    /// memory, registers and stalls as the same words one at a time.
+    #[test]
+    fn quadwords_match_single_words() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as u32
+        };
+        for _ in 0..400 {
+            let mut s: Vec<u32> = Vec::new();
+            while s.len() < 600 {
+                let irq = if rnd() % 12 == 0 { 0x8000_0000 } else { 0 };
+                match rnd() % 12 {
+                    0 => s.push(irq | 0x0100_0000 | (rnd() % 6) << 8 | rnd() % 6),
+                    1 => s.extend([irq | 0x2000_0000, rnd()]),
+                    2 => s.extend([0x3000_0000, rnd(), rnd(), rnd(), rnd()]),
+                    3 => s.push(0x0500_0000 | rnd() % 3),
+                    4 => {
+                        let n = rnd() % 40 + 1;
+                        s.push(irq | 0x4A00_0000 | n << 16 | rnd() % 0x800);
+                        s.extend((0..n * 2).map(|_| rnd()));
+                    }
+                    5 => {
+                        // IMAGE and A+D packets through DIRECT.
+                        let n = rnd() % 5 + 1;
+                        s.push(irq | 0x5000_0000 | (n + 3));
+                        s.extend([n, 2 << 26, 0, 0]);
+                        s.extend((0..n * 4).map(|_| rnd()));
+                        s.extend([0x8001, 1 << 28, 0xE, 0, rnd(), rnd(), 0x54, 0]);
+                    }
+                    _ => {
+                        let (vn, vl, num) = (rnd() % 4, rnd() % 4, rnd() % 60 + 1);
+                        if vl == 3 && vn != 3 {
+                            continue;
+                        }
+                        // Padded past any length the format can need.
+                        s.push(irq | (0x60 | (rnd() % 2) << 4 | vn << 2 | vl) << 24 | num << 16 | (rnd() & 0xC3FF));
+                        s.extend((0..num * 4).map(|_| rnd() & 0x00FF_FFFF));
+                    }
+                }
+            }
+            s.resize(s.len().next_multiple_of(4), 0);
+            let (mut a, mut b) = (Rig::new(), Rig::new());
+            let mut left = &s[..];
+            while !left.is_empty() {
+                let n = (rnd() as usize % 30 + 1) * 4;
+                let bytes: Vec<u8> = left[..n.min(left.len())].iter().flat_map(|w| w.to_le_bytes()).collect();
+                let took = a.vif.push_quads(&mut a.gs, &mut a.gif, &mut a.vu1, &bytes) * 4;
+                b.feed(&left[..took]);
+                assert_eq!(a.vif.stalled(), b.vif.stalled());
+                assert_eq!(a.vif.take_irq(), b.vif.take_irq());
+                left = &left[took..];
+                if a.vif.stalled() {
+                    a.vif.clear_stall(&mut a.gs, &mut a.gif, &mut a.vu1);
+                    b.vif.clear_stall(&mut b.gs, &mut b.gif, &mut b.vu1);
+                }
+            }
+            assert!(a.vu1.data == b.vu1.data && a.vu1.micro == b.vu1.micro);
+            // Whole quadwords go past the buffer that single words of DIRECT
+            // are assembled in; what it held last is never read again.
+            for r in [&mut a, &mut b] {
+                let n = r.vif.buf_len;
+                r.vif.buf[n..].fill(0);
+            }
+            let state = |r: &Rig| (postcard::to_allocvec(&r.vif).unwrap(), postcard::to_allocvec(&r.gif).unwrap());
+            assert_eq!(state(&a), state(&b));
+        }
     }
 
     #[test]

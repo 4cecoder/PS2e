@@ -15,6 +15,8 @@ use tracing::{debug, trace, warn};
 use serde::{Deserialize, Serialize};
 
 mod canvas;
+#[cfg(feature = "threads")]
+mod lanes;
 pub mod clut;
 pub mod front;
 mod layout;
@@ -1114,7 +1116,7 @@ impl Gs {
                 // go to the worker pool when there is one.
                 let missing = field;
                 let bands =
-                    if cfg!(feature = "threads") && !self.raster.pool.is_empty() { raster::PARALLEL_LANES } else { 1 };
+                    if cfg!(feature = "threads") { raster::PARALLEL_BANDS } else { 1 };
                 let rows_per_band = (h as usize).div_ceil(bands);
                 let run_band = |band: usize, out_band: &mut [u8]| {
                     let y0 = band * rows_per_band;

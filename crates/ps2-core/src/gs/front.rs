@@ -205,6 +205,7 @@ impl GsFront {
         let join = std::thread::Builder::new()
             .name("gs".into())
             .spawn(move || {
+                crate::thread_priority::raise();
                 let mut gs = Gs::new();
                 loop {
                     let mut batch = {
@@ -367,6 +368,19 @@ impl GsFront {
                 }
             }
             _ => self.push(Cmd::Reg(reg, v)),
+        }
+    }
+
+    /// HWREG writes for a run of IMAGE data, 64 bits each.
+    pub fn write_image(&mut self, data: &[u8]) {
+        let words = data.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w));
+        if self.inline.is_some() {
+            words.for_each(|v| self.write_reg(0x54, v));
+            return;
+        }
+        self.image.extend(words);
+        if self.image.len() >= IMAGE_RUN_MAX {
+            self.flush_image();
         }
     }
 
