@@ -46,9 +46,8 @@ pub struct EeDmaChannel {
 }
 
 impl EeDmaChannel {
-    /// Mirror the upper 16 bits of a fetched DMAtag (IRQ, ID, PCE, etc.) into
-    /// `Dn_CHCR[31:16]`, matching EE DMAC hardware (EE User's Manual §4.4.1).
-    #[inline]
+    /// A fetched source-chain tag's upper 16 bits (IRQ, ID, PCE) show up
+    /// in `Dn_CHCR[31:16]`, where interrupt handlers read the tag back.
     fn latch_tag(&mut self, tag_lo: u32) {
         self.chcr = (self.chcr & 0x0000_FFFF) | (tag_lo & 0xFFFF_0000);
     }
@@ -914,6 +913,8 @@ pub const MEMCARD_PAGES: usize = 16384;
 const MEMCARD_BLOCK: usize = 16;
 /// VIF_STAT.FDR: the VIF FIFO's transfer direction.
 const VIF_STAT_FDR: u64 = 1 << 23;
+const VIF_STAT_VIS: u64 = 1 << 10;
+const VIF_STAT_INT: u64 = 1 << 11;
 /// Sector size the PS1 read command works in, unrelated to the PS2 page size.
 const PS1_SECTOR: usize = 128;
 
@@ -2190,8 +2191,6 @@ impl Bus {
             }
             0x1200_0000..=0x1200_1FFF => self.read_gs_priv::<N>(addr),
             0x1C00_0000..=0x1C1F_FFFF => read_le::<N>(&self.iop_ram, (addr & 0x1F_FFFF) as usize),
-            // IOP-side SIF MMIO window seen from the EE over the SBUS bridge.
-            0x1D00_0000..=0x1D00_00FF => self.sif.iop_read(addr) as u64,
             0x1F80_0000..=0x1F80_FFFF => {
                 // IOP MMIO window as seen from the EE.
                 self.warn_stub(addr, "IOP MMIO window seen from the EE");
@@ -2249,15 +2248,6 @@ impl Bus {
                 let off = (addr & 0x1F_FFFF) as usize;
                 write_le::<N>(&mut self.iop_ram, off, v);
                 self.iop_ram_written(off, N);
-            }
-            // IOP-side SIF MMIO window seen from the EE over the SBUS bridge
-            // (e.g. sceSifStopDma / BIOS writes to 0xBD00_0040).
-            0x1D00_0000..=0x1D00_00FF => {
-                self.sif.iop_write(addr, v as u32);
-                if addr & 0xF0 == 0x30 {
-                    self.intc_stat |= 1 << 1;
-                    self.intc_changed();
-                }
             }
             0x1F80_0000..=0x1F80_FFFF => {
                 self.warn_stub(addr, "IOP MMIO window seen from the EE");
@@ -2349,19 +2339,15 @@ impl Bus {
             // direction. The mask bits would come from GIF_MODE, which
             // nothing has needed yet.
             0x1000_3020 => 0,
-            // VIF0_STAT / VIF1_STAT: expose bit 11 (INT) when stalled on a
-            // VIFcode `I`-bit interrupt, plus FDR on VIF1.
-            0x1000_3800 => {
+            // VIF0_STAT / VIF1_STAT. Same story — the parser is never caught
+            // mid-code; the only stall modelled is the `I`-bit one (VIS and
+            // INT). FDR is kept as written; GS-to-EE readback through the
+            // FIFO is not modelled, and a set FDR is warned about on write.
+            0x1000_3800 | 0x1000_3C00 => {
+                let vif = if off & 0x400 == 0 { &self.vif0 } else { &self.vif1 };
                 let mut s = read_le::<4>(&self.mmio, off & !3) & VIF_STAT_FDR;
-                if self.vif0.stalled() {
-                    s |= 1 << 11;
-                }
-                s
-            }
-            0x1000_3C00 => {
-                let mut s = read_le::<4>(&self.mmio, off & !3) & VIF_STAT_FDR;
-                if self.vif1.stalled() {
-                    s |= 1 << 11;
+                if vif.stalled() {
+                    s |= VIF_STAT_VIS | VIF_STAT_INT;
                 }
                 s
             }
@@ -2479,6 +2465,7 @@ impl Bus {
                     let Bus { vif0, gs, gif, vu0, .. } = self;
                     vif0.push_word(gs, gif, vu0, w);
                 }
+                self.vif0_check_irq();
                 return;
             }
             // IPU_FROM (ch3): normal mode only; it runs as far as the
@@ -2648,48 +2635,44 @@ impl Bus {
                 }
                 return;
             }
-            // VIF0_FBRST / VIF0_ERR
-            0x1000_3810 => {
-                if v & 1 != 0 {
-                    self.vif0.reset();
-                }
-                if v & 8 != 0 {
-                    self.vif0
-                        .clear_stall(&mut self.gs, &mut self.gif, &mut self.vu0);
-                    self.vif0_check_irq();
-                    if !self.vif0.stalled() && self.dma_vif0.chcr & EE_CHCR_STR != 0 {
-                        self.pump_vif0();
-                    }
-                }
-                return;
-            }
-            0x1000_3820 => {
-                self.vif0.set_mii(v & 1 != 0);
-            }
             // VIF1_STAT is read-only apart from FDR, which picks the FIFO's
             // direction. Nothing has needed the GS-to-EE side yet.
             0x1000_3C00 if v & u64::from(VIF_STAT_FDR) != 0 => {
                 warn!(target: "ps2_core::bus::vif", "VIF1 GS-to-EE readback requested (not modelled)");
             }
-            // VIF1_FBRST: RST (bit 0) resets parser/FIFO; STC (bit 3) clears
-            // an `I`-bit stall and resumes any in-flight VIF1 DMA chain.
+            // VIFn_FBRST: RST (bit 0) resets the parser, STC (bit 3) ends an
+            // `I`-bit stall and resumes the channel feeding it.
+            0x1000_3810 => {
+                if v & 1 != 0 {
+                    self.vif0.reset();
+                }
+                if v & 8 != 0 {
+                    let Bus { vif0, gs, gif, vu0, .. } = self;
+                    vif0.clear_stall(gs, gif, vu0);
+                    self.vif0_check_irq();
+                    if self.dma_vif0.chcr & EE_CHCR_STR != 0 {
+                        self.pump_vif0();
+                    }
+                }
+                return;
+            }
             0x1000_3C10 => {
                 if v & 1 != 0 {
                     self.vif1.reset();
                 }
                 if v & 8 != 0 {
-                    self.vif1
-                        .clear_stall(&mut self.gs, &mut self.gif, &mut self.vu1);
+                    let Bus { vif1, gs, gif, vu1, .. } = self;
+                    vif1.clear_stall(gs, gif, vu1);
                     self.vif1_check_irq();
-                    if !self.vif1.stalled() && self.dma_vif1.chcr & EE_CHCR_STR != 0 {
+                    if self.dma_vif1.chcr & EE_CHCR_STR != 0 {
                         self.pump_vif1();
                     }
                 }
                 return;
             }
-            0x1000_3C20 => {
-                self.vif1.set_mii(v & 1 != 0);
-            }
+            // VIFn_ERR: stored as written; MII masks the `I` bit.
+            0x1000_3820 => self.vif0.set_mii(v & 1 != 0),
+            0x1000_3C20 => self.vif1.set_mii(v & 1 != 0),
             // VIF1 FIFO: direct programmed writes feed the same parser.
             0x1000_5000..=0x1000_5FF0 => {
                 for i in 0..(N as u32 / 4) {
@@ -3040,6 +3023,10 @@ impl Bus {
         let _p = prof::scope(prof::Slot::Vif1);
         let mut guard = 0u32;
         while self.dma_vif0.chcr & EE_CHCR_STR != 0 {
+            // An `I`-bit stall holds the channel with STR set until STC.
+            if self.vif0.stalled() {
+                break;
+            }
             guard += 1;
             if guard > 1_000_000 {
                 warn!(target: "ps2_core::bus::dma", "VIF0 DMA hit its iteration limit");
@@ -3053,6 +3040,7 @@ impl Bus {
                 }
                 self.dma_vif0.madr = self.dma_vif0.madr.wrapping_add(16);
                 self.dma_vif0.qwc -= 1;
+                self.vif0_check_irq();
                 continue;
             }
             // Block finished.
@@ -3145,6 +3133,7 @@ impl Bus {
                     .push_word(&mut self.gs, &mut self.gif, &mut self.vu0, tag[3]);
             }
             self.dma_vif0.qwc = qwc;
+            self.vif0_check_irq();
         }
     }
 
@@ -3162,12 +3151,11 @@ impl Bus {
         }
     }
 
-    /// Run the VIF1 channel (ch1) until completion or a VIFcode `I`-bit stall.
+    /// Run the GIF channel (ch2) to completion: normal or source chain.
     fn pump_vif1(&mut self) {
         let _p = prof::scope(prof::Slot::Vif1);
         let mut guard = 0u32;
         while self.dma_vif1.chcr & EE_CHCR_STR != 0 {
-            self.vif1_check_irq();
             if self.vif1.stalled() {
                 break;
             }
@@ -3982,6 +3970,7 @@ impl Bus {
                 }
                 self.dma_sif1.qwc = 0;
                 progressed = true;
+                // A normal-mode transfer is one block with no tag after it.
                 let normal = (self.dma_sif1.chcr >> 2) & 3 == 0;
                 if normal || self.dma_sif1.tag_end {
                     self.dma_sif1.chcr &= !EE_CHCR_STR;
@@ -4074,8 +4063,8 @@ impl Bus {
                 self.sif.fifo1.pop_front();
                 ch.recv_addr = w0 & 0xFF_FFFF;
                 ch.recv_start = ch.recv_addr;
-                ch.recv_left = w1 & 0xFF_FFFF;
-                ch.recv_pad = (4 - (ch.recv_left & 3)) & 3;
+                ch.recv_left = w1;
+                ch.recv_pad = (4 - (w1 & 3)) & 3;
                 ch.recv_end = w0 & 0xC000_0000 != 0;
                 trace!(
                     target: "ps2_core::bus::sifdma",
@@ -4973,11 +4962,14 @@ mod tests {
         b.write32(0x1000_B400, 0x105); // chain, to device, start
         // The input FIFO is eight quadwords deep, so the channel is still
         // inside the first tag with its start bit set.
-        assert_eq!(b.read32(0x1000_B400), 0x105);
+        // MOD/DIR/STR survive; the TAG field holds the first tag's upper
+        // half (ID = ref).
+        assert_eq!(b.read32(0x1000_B400) & 0xFFFF, 0x105);
+        assert_eq!(b.read32(0x1000_B400) >> 16, 0x3000);
         assert_eq!(b.read32(0x1000_B410), 0x0011_0080);
         assert_eq!(b.read32(0x1000_B420), 8);
         b.write32(0x1000_B400, 1);
-        assert_eq!(b.read32(0x1000_B400), 0x5);
+        assert_eq!(b.read32(0x1000_B400) & 0xFFFF, 0x5);
         // Restore the saved context and let the decoder drain: the chain
         // picks the `refe` tag up and ends there, one tag past where it
         // stopped.
@@ -4990,6 +4982,52 @@ mod tests {
         ipu_bclr(&mut b);
         assert_eq!(b.read32(0x1000_B400) & EE_CHCR_STR, 0);
         assert_eq!(b.read32(0x1000_B430), 0x0010_0020);
+    }
+
+    /// A normal-mode EE SIF1 transfer ends after its block; it must not go
+    /// on to read a source-chain tag at TADR.
+    #[test]
+    fn ee_sif1_normal_transfer_ends_after_its_block() {
+        let mut b = bus();
+        b.write32(0x0001_0000, 0x1111_1111);
+        // An `end` tag with one quadword behind it, where TADR points.
+        b.write32(0x0002_0000, 0x7000_0001);
+        b.write32(0x1000_C430, 0x0002_0000); // TADR
+        b.write32(0x1000_C410, 0x0001_0000); // MADR
+        b.write32(0x1000_C420, 1); // QWC
+        b.write32(0x1000_C400, 0x101); // normal, from memory, start
+        assert_eq!(b.read32(0x1000_C400) & EE_CHCR_STR, 0);
+        assert_eq!(b.sif.fifo1.len(), 4);
+        assert_eq!(b.sif.fifo1[0], 0x1111_1111);
+        assert_eq!(b.read32(0x1000_C430), 0x0002_0000);
+    }
+
+    /// A VIF0 DMA transfer that hits an `I`-bit VIFcode raises INTC bit 4
+    /// and holds the channel until VIF0_FBRST.STC, then finishes.
+    #[test]
+    fn vif0_dma_stalls_on_the_interrupt_bit_until_stc() {
+        let mut b = bus();
+        // NOP with I, UNPACK V4-32 of one vector, then its data.
+        for (i, w) in [0x8000_0000u32, 0x6C01_0000, 0x11, 0x22, 0x33, 0x44, 0, 0]
+            .into_iter()
+            .enumerate()
+        {
+            b.write32(0x0001_0000 + 4 * i as u32, w);
+        }
+        b.write32(0x1000_8010, 0x0001_0000); // MADR
+        b.write32(0x1000_8020, 2); // QWC
+        b.write32(0x1000_8000, 0x101); // normal, from memory, start
+        assert_ne!(b.read32(0x1000_8000) & EE_CHCR_STR, 0);
+        assert_eq!(b.read32(0x1000_8020), 1);
+        assert_ne!(b.read32(0x1000_F000) & 1 << 4, 0);
+        assert_ne!(b.read32(0x1000_3800) & (1 << 10 | 1 << 11), 0);
+        assert_eq!(&b.vu0.data[0..4], &[0, 0, 0, 0]);
+
+        b.write32(0x1000_3810, 8); // STC
+        assert_eq!(b.read32(0x1000_8000) & EE_CHCR_STR, 0);
+        assert_eq!(b.read32(0x1000_3800) & (1 << 10 | 1 << 11), 0);
+        assert_eq!(&b.vu0.data[0..4], &0x11u32.to_le_bytes());
+        assert_eq!(&b.vu0.data[12..16], &0x44u32.to_le_bytes());
     }
 
     /// A normal transfer borrowing channel 4 -- the movie player feeds the

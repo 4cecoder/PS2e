@@ -2381,9 +2381,9 @@ impl Painter<'_> {
     /// Fill `dst` with the row's filtered texels for a constant-weight
     /// bilinear sprite row: per pixel the taps move by the integral `du`
     /// while `wx`/`wy` stay fixed. The in-bounds run with a step of one is
-    /// done two pixels per SSE2 vector with exactly [`bilerp_sse2`]'s
-    /// operation order, so the results stay bit-identical to the per-pixel
-    /// path.
+    /// done two pixels per SSE2/NEON vector with exactly the operation
+    /// order of [`bilerp_sse2`]/[`bilerp_neon`], so the results stay
+    /// bit-identical to the per-pixel path.
     fn prefilter_const(dst: &mut Vec<u32>, a: &FastRow, wx: u32) {
         let count = (a.pxb - a.pxa).max(0) as usize;
         dst.clear();
@@ -3701,8 +3701,10 @@ mod tests {
                     let e = p.map(|t| expand16(t, texa));
                     let want = bilerp_rgba(e[0], e[1], e[2], e[3], wx, wy);
                     #[cfg(target_arch = "x86_64")]
+                    // SAFETY: SSE2 is baseline on x86_64.
                     let got = unsafe { bilerp16_sse2(p, texa, wx, wy) };
                     #[cfg(target_arch = "aarch64")]
+                    // SAFETY: NEON is baseline on aarch64.
                     let got = unsafe { bilerp16_neon(p, texa, wx, wy) };
                     assert_eq!(got, want, "texel {px:#06x} aem {aem:#x} w ({wx},{wy})");
                 }

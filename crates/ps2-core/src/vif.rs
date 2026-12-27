@@ -69,22 +69,17 @@ pub struct Vif {
     /// Ring of the last command words, dumped when the stream desyncs.
     history: [u32; 8],
     hist_pos: usize,
-    /// VIF_ERR.MII: masks VIFcode bit 31 (`I`) interrupts when set.
-    #[serde(default)]
+    /// VIFn_ERR.MII: the `I` bit of a VIFcode is ignored while set.
     mii: bool,
-    /// Latched when a VIFcode with bit 31 (`I=1`) is decoded; stalls the VIF
-    /// and fires the EE INTC interrupt once that command completes.
-    #[serde(default)]
+    /// A VIFcode with the `I` bit is in progress; the stall starts when it
+    /// completes.
     irq_pending: bool,
-    /// True while stalled on a VIF interrupt waiting for `VIFn_FBRST.STC`.
-    #[serde(default)]
+    /// Stalled on an `I`-bit interrupt until VIFn_FBRST.STC.
     stalled_int: bool,
-    /// One-shot interrupt edge consumed by `Bus` to raise EE INTC (VIF0/VIF1).
-    #[serde(default)]
+    /// Interrupt not yet raised on the INTC; the bus takes it.
     irq_edge: bool,
-    /// Words arriving in the same DMA qword/tag after a stall are queued
-    /// here and drained once `VIFn_FBRST.STC` clears the stall.
-    #[serde(default)]
+    /// Words that arrived during the stall, fed in order on STC. At most
+    /// the rest of a DMA quadword, unless software writes the FIFO directly.
     pending: VecDeque<u32>,
 }
 
@@ -122,22 +117,21 @@ impl Vif {
         }
     }
 
-    /// Update the `VIF_ERR.MII` (Mask Interrupt) flag.
     pub fn set_mii(&mut self, mii: bool) {
         self.mii = mii;
     }
 
-    /// True while VIF is stalled on an `I`-bit interrupt (`VIFn_STAT.INT`).
+    /// Stalled on an `I`-bit interrupt (VIFn_STAT.VIS/INT).
     pub fn stalled(&self) -> bool {
         self.stalled_int
     }
 
-    /// Consume a pending interrupt edge to raise EE INTC (bit 4/5).
+    /// True once per interrupt; the bus raises the INTC line on it.
     pub fn take_irq(&mut self) -> bool {
         std::mem::take(&mut self.irq_edge)
     }
 
-    /// Handle `VIFn_FBRST.RST` (bit 0): reset parser state, FIFO, and stalls.
+    /// VIFn_FBRST.RST: drop the command in progress and any stall.
     pub fn reset(&mut self) {
         self.state = State::Cmd;
         self.buf_len = 0;
@@ -147,8 +141,8 @@ impl Vif {
         self.pending.clear();
     }
 
-    /// Handle `VIFn_FBRST.STC` (bit 3): clear stall and drain queued words
-    /// until the queue empties or another `I`-bit interrupt stalls again.
+    /// VIFn_FBRST.STC: end the stall and feed the words held during it,
+    /// up to the next `I`-bit stall.
     pub fn clear_stall(&mut self, gs: &mut GsFront, gif: &mut Gif, vu1: &mut Vu1) {
         self.stalled_int = false;
         while !self.stalled_int {
@@ -168,7 +162,7 @@ impl Vif {
     /// padding bytes are dropped when the last write lands (the stream is
     /// word-aligned per unpack).
     fn unpack_drain(&mut self, vu1: &mut Vu1) {
-        let (mask, mut row, col, stmod) = (self.mask, self.row, self.col, self.stmod);
+        let (mask, row, col) = (self.mask, self.row, self.col);
         let cl = if self.cl == 0 { 256 } else { self.cl };
         let wl = if self.wl == 0 { 256 } else { self.wl };
         let State::Unpack {
@@ -254,15 +248,7 @@ impl Vif {
                     };
                     match code {
                         0 => {
-                            if let Some(mut v) = elem {
-                                match stmod {
-                                    1 => v = v.wrapping_add(row[f]),
-                                    2 => {
-                                        v = v.wrapping_add(row[f]);
-                                        row[f] = v;
-                                    }
-                                    _ => {}
-                                }
+                            if let Some(v) = elem {
                                 write_field(&mut vu1.data, f, v);
                             }
                         }
@@ -286,11 +272,9 @@ impl Vif {
         if *writes_left == 0 {
             self.state = State::Cmd;
         }
-        self.row = row;
     }
 
-    /// Feed one 32-bit word of the VIF stream. If currently stalled on an
-    /// `I`-bit interrupt, the word is queued until `VIFn_FBRST.STC` runs.
+    /// Feed one 32-bit word of the VIF1 stream.
     pub fn push_word(&mut self, gs: &mut GsFront, gif: &mut Gif, vu1: &mut Vu1, w: u32) {
         if self.stalled_int {
             self.pending.push_back(w);
@@ -348,10 +332,9 @@ impl Vif {
                 }
             }
         }
-        // An `I`-bit interrupt triggers once the tagged VIFcode finishes
-        // (immediately for single-word commands like NOP/FLUSHA, or after the
-        // final data word for multi-word commands like DIRECT/UNPACK/MPG).
-        if matches!(self.state, State::Cmd) && self.irq_pending {
+        // The stall starts once the VIFcode carrying the `I` bit has
+        // finished, data words included.
+        if self.irq_pending && matches!(self.state, State::Cmd) {
             self.irq_pending = false;
             self.stalled_int = true;
             self.irq_edge = true;
@@ -360,7 +343,13 @@ impl Vif {
 
     fn command(&mut self, gs: &mut GsFront, gif: &mut Gif, vu1: &mut Vu1, w: u32) {
         if w & 0x8000_0000 != 0 && !self.mii {
-            self.irq_pending = true;
+            // MARK interrupts without stalling (PCSX2 leaves VIS clear for
+            // it, so the DMA keeps going).
+            if (w >> 24) & 0x7F == 0x07 {
+                self.irq_edge = true;
+            } else {
+                self.irq_pending = true;
+            }
         }
         let cmd = (w >> 24) & 0x7F;
         let imm = w & 0xFFFF;
@@ -383,11 +372,11 @@ impl Vif {
             0x03 => self.base = imm & 0x3FF,
             0x04 => self.itops = imm & 0x3FF,
             0x05 => {
-                // STMOD: 0 = normal, 1 = offset (+ROW), 2 = difference (+ROW, ROW = result).
+                // STMOD: row-addition modes are not implemented yet.
                 self.stmod = imm & 3;
-                if self.stmod == 3 && !self.warned_stmod {
+                if self.stmod != 0 && !self.warned_stmod {
                     self.warned_stmod = true;
-                    warn!(target: "ps2_core::vif", mode = self.stmod, "reserved STMOD mode 3 treated as normal (reported once)");
+                    warn!(target: "ps2_core::vif", mode = self.stmod, "STMOD addition mode ignored (reported once)");
                 }
             }
             // MSKPATH3/MARK: accepted so the stream stays in sync.
@@ -614,17 +603,15 @@ mod tests {
         assert_eq!(&r.vu1.micro[8..12], &[0xAD, 0xDE, 0, 0]);
     }
 
+    /// A NOP with the `I` bit stalls the VIF; the UNPACK behind it in the
+    /// same quadword waits until STC.
     #[test]
-    fn vif_interrupt_stalls_queues_and_resumes_on_stc() {
+    fn interrupt_bit_stalls_until_stc() {
         let mut r = Rig::new();
-        // NOP with I=1 (0x8000_0000) followed by an UNPACK V4-32 in the same
-        // DMA qword: VIF must stall + raise an IRQ edge, queue the trailing
-        // words, and process them once clear_stall (VIFn_FBRST.STC) runs.
         r.feed(&[0x8000_0000, 0x6C01_0000, 0x11, 0x22, 0x33, 0x44]);
         assert!(r.vif.stalled());
         assert!(r.vif.take_irq());
         assert!(!r.vif.take_irq());
-        // Queued UNPACK hasn't written VU1 memory yet while stalled.
         assert_eq!(&r.vu1.data[0..4], &[0, 0, 0, 0]);
 
         r.vif.clear_stall(&mut r.gs, &mut r.gif, &mut r.vu1);
@@ -634,8 +621,28 @@ mod tests {
         assert_eq!(&r.vu1.data[12..16], &0x44u32.to_le_bytes());
     }
 
+    /// On a multi-word VIFcode the stall starts after its last data word.
     #[test]
-    fn vif_mii_masks_interrupt_bit() {
+    fn interrupt_bit_waits_for_the_command_data() {
+        let mut r = Rig::new();
+        r.feed(&[0xEC01_0000, 0x11, 0x22, 0x33]);
+        assert!(!r.vif.stalled());
+        r.feed(&[0x44]);
+        assert!(r.vif.stalled());
+        assert_eq!(&r.vu1.data[12..16], &0x44u32.to_le_bytes());
+    }
+
+    #[test]
+    fn mark_interrupts_without_stalling() {
+        let mut r = Rig::new();
+        r.feed(&[0x8700_1234, 0x6C01_0000, 0x11, 0x22, 0x33, 0x44]);
+        assert!(r.vif.take_irq());
+        assert!(!r.vif.stalled());
+        assert_eq!(&r.vu1.data[12..16], &0x44u32.to_le_bytes());
+    }
+
+    #[test]
+    fn mii_masks_the_interrupt_bit() {
         let mut r = Rig::new();
         r.vif.set_mii(true);
         r.feed(&[0x8000_0000, 0x0000_0000]);
@@ -643,19 +650,16 @@ mod tests {
         assert!(!r.vif.take_irq());
     }
 
+    /// A state saved during a stall loads stalled, with the held words.
     #[test]
-    fn stmod_offset_and_difference_add_row() {
+    fn a_stall_survives_a_state_round_trip() {
         let mut r = Rig::new();
-        // STROW = [10, 20, 30, 40]
-        r.feed(&[0x3000_0000, 10, 20, 30, 40]);
-        // STMOD = 1 (Offset): UNPACK V4-32, 1 write of [1, 2, 3, 4] -> [11, 22, 33, 44]
-        r.feed(&[0x0500_0001, 0x6C01_0000, 1, 2, 3, 4]);
-        assert_eq!(u32::from_le_bytes(r.vu1.data[0..4].try_into().unwrap()), 11);
-        assert_eq!(u32::from_le_bytes(r.vu1.data[12..16].try_into().unwrap()), 44);
-        // STMOD = 2 (Difference): 2 writes of [1, 1, 1, 1] -> [11, 21, 31, 41], then [12, 22, 32, 42]
-        r.feed(&[0x0500_0002, 0x6C02_0001, 1, 1, 1, 1, 1, 1, 1, 1]);
-        assert_eq!(u32::from_le_bytes(r.vu1.data[16..20].try_into().unwrap()), 11);
-        assert_eq!(u32::from_le_bytes(r.vu1.data[32..36].try_into().unwrap()), 12);
-        assert_eq!(u32::from_le_bytes(r.vu1.data[44..48].try_into().unwrap()), 42);
+        r.feed(&[0x8000_0000, 0x6C01_0000, 0x11, 0x22, 0x33, 0x44]);
+        r.vif.take_irq();
+        let bytes = postcard::to_allocvec(&r.vif).unwrap();
+        r.vif = postcard::from_bytes(&bytes).unwrap();
+        assert!(r.vif.stalled());
+        r.vif.clear_stall(&mut r.gs, &mut r.gif, &mut r.vu1);
+        assert_eq!(&r.vu1.data[12..16], &0x44u32.to_le_bytes());
     }
 }

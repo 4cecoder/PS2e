@@ -16,8 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-/// Emulation slice: 5ms of machine time per pacer iteration.
-const SLICE: u64 = EE_CLOCK_HZ / 200;
+/// Emulation slice: 1ms of machine time per pacer iteration. Short so that
+/// audio arrives in small batches; 5ms batches made the playback rate
+/// warble at the batch rate.
+const SLICE: u64 = EE_CLOCK_HZ / 1000;
 /// Audio cushion the pacer keeps buffered (frames; ~80ms at 48kHz). Doubles
 /// as the output latency, and absorbs host-side load spikes of the same
 /// length.
@@ -590,23 +592,21 @@ impl Worker {
             if panels & PANEL_MEMORY != 0 {
                 self.publish_memory();
             }
-            let mut new_frame = false;
             if let Some((w, h, rgba)) = self.sys.latest_frame_shared()
                 && w > 0
                 && h > 0
             {
+                // The same frame published again would be uploaded again;
+                // the repaint below still runs so the status line stays live.
                 let mut f = self.shared.frame.lock().unwrap();
                 if f.width != w || f.height != h || !Arc::ptr_eq(&f.rgba, &rgba) {
                     f.width = w;
                     f.height = h;
                     f.rgba = rgba;
                     f.seq = f.seq.wrapping_add(1);
-                    new_frame = true;
                 }
             }
-            if new_frame || panels != 0 {
-                self.ctx.request_repaint();
-            }
+            self.ctx.request_repaint();
         }
 
         let elapsed = now.duration_since(self.speed_window_start);
