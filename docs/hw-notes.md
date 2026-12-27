@@ -23,6 +23,9 @@ the BIOS reimplementation project (`PS2BiosRebuild`).
 - [EE timers (learned during OSDSYS bring-up)](#ee-timers-learned-during-osdsys-bring-up)
 - [EE kernel TLB usage](#ee-kernel-tlb-usage)
 - [VU0 macro mode (COP2)](#vu0-macro-mode-cop2)
+- [VU integer branch hazard](#vu-integer-branch-hazard)
+- [VU I register timing](#vu-i-register-timing)
+- [VU divide timing](#vu-divide-timing)
 - [IOP load-delay pipeline (the "SCP" bug)](#iop-load-delay-pipeline-the-scp-bug)
 
 **Graphics**

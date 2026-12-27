@@ -500,6 +500,9 @@ fn run_control(
         // would let one `run` through underneath it.
         let debugger_owns = debugger.as_ref().is_some_and(|d| d.attached());
         if !ctl.pump(&mut sys, debugger_owns) {
+            if let Some(report) = ps2_core::prof::report() {
+                eprintln!("{report}");
+            }
             break;
         }
         // What a control command produced is already in the buffer `tty`
