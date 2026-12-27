@@ -25,6 +25,8 @@ rustc-ice-*.txt
 
 # Assets
 assets/
+# The window's fonts are part of the source.
+!crates/ps2-app/assets/
 
 # Claude Code
 .claude/
