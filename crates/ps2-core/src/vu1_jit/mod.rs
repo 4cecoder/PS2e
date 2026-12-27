@@ -1,4 +1,5 @@
-//! VU1 dynamic recompiler (x86-64).
+//! VU1 dynamic recompiler. `emit_x64.rs` and `emit_a64.rs` each write the
+//! machine code for one host.
 //!
 //! Translates runs of instruction pairs out of micro memory into native
 //! blocks. The unit of translation is a *block*: straight-line pairs up to
@@ -17,19 +18,18 @@
 //! boundary, which is what `Vu1::run_interp` is for — a block that meets a
 //! shape it cannot express hands the rest of the program back.
 
+#[cfg_attr(target_arch = "x86_64", path = "emit_x64.rs")]
+#[cfg_attr(target_arch = "aarch64", path = "emit_a64.rs")]
 mod emit;
 mod helpers;
+mod shared;
 #[cfg(test)]
 mod tests;
 
-use dynasm::dynasm;
-use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, x64::X64Relocation};
 use crate::gif::Gif;
 use crate::gs::GsFront;
 use crate::jit_arena::Arena;
 use crate::vu1::{PAIR_LIMIT, Vu1};
-use emit::Ops;
-use helpers::NO_BRANCH;
 
 /// A compiled block: `(vu, gs, gif) -> status | pairs retired`.
 type Entry = unsafe extern "C" fn(*mut Vu1, *mut GsFront, *mut Gif) -> u32;
@@ -168,7 +168,7 @@ pub fn run(vu: &mut Vu1, gs: &mut GsFront, gif: &mut Gif, start: u16) {
         jit.select(&vu.micro).expect("VU1 code arena");
         jit.micro_gen = vu.micro_gen;
     }
-    debug_assert_eq!(vu.data_qw_mask as i32, emit::DATA_QW_MASK, "the recompiler only runs VU1");
+    debug_assert_eq!(vu.data_qw_mask as i32, shared::DATA_QW_MASK, "the recompiler only runs VU1");
     vu.data_ptr = vu.data.as_mut_ptr() as usize;
     let mut budget = PAIR_LIMIT;
     vu.next_pc = start & vu.pc_mask;
@@ -212,8 +212,8 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
         jit.spill();
     }
     let base = jit.images[jit.cur].arena.next_addr();
-    let mut ops = VecAssembler::<X64Relocation>::new(base);
-    prologue(&mut ops);
+    let mut ops = emit::Ops::new(base);
+    emit::prologue(&mut ops);
 
     let mask = vu.pc_mask;
     let mut cur = pc;
@@ -222,13 +222,13 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
     // hazard; `None` at the block's first pair, which checks at run time.
     let mut prev_dest: Option<u32> = None;
     let dest_of = |lower: u32, upper: u32| {
-        if upper & (1 << 31) != 0 { None } else { emit::lower_vi_dest(lower) }
+        if upper & (1 << 31) != 0 { None } else { shared::lower_vi_dest(lower) }
     };
     loop {
         let (lower, upper) = fetch(vu, cur);
         let ibit = upper & (1 << 31) != 0;
         let ebit = upper & (1 << 30) != 0;
-        let branchy = !ibit && emit::is_branch(lower);
+        let branchy = !ibit && shared::is_branch(lower);
         let first = n == 0;
 
         if !ebit && !branchy {
@@ -236,16 +236,16 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
             // branches on what this one writes.
             let dest = dest_of(lower, upper);
             let (nl, nu) = fetch(vu, (cur + 1) & mask);
-            let next_reads = if nu & (1 << 31) != 0 { [None, None] } else { emit::branch_vi_reads(nl) };
+            let next_reads = if nu & (1 << 31) != 0 { [None, None] } else { shared::branch_vi_reads(nl) };
             let set = dest.filter(|d| next_reads.contains(&Some(*d)));
-            let hz = emit::Hazard { set, clear_before: first, ..Default::default() };
+            let hz = shared::Hazard { set, clear_before: first, ..Default::default() };
             emit::pair(&mut ops, cur, upper, lower, hz);
             prev_dest = dest;
             n += 1;
             cur = (cur + 1) & mask;
             if n >= MAX_PAIRS {
-                exit_hazard(&mut ops, set.is_some());
-                exit(&mut ops, mask, cur, false, 0);
+                emit::exit_hazard(&mut ops, set.is_some());
+                emit::exit(&mut ops, mask, cur, false, 0);
                 break;
             }
             continue;
@@ -260,18 +260,18 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
         let d = (cur + 1) & mask;
         let (dl, du) = fetch(vu, d);
         let d_ibit = du & (1 << 31) != 0;
-        if !ebit && (du & (1 << 30) != 0 || (!d_ibit && emit::is_branch(dl))) {
+        if !ebit && (du & (1 << 30) != 0 || (!d_ibit && shared::is_branch(dl))) {
             // The interpreter takes over from `cur`. Its end-of-pair shift
             // would promote whatever an earlier fallback recorded, so
             // clear that; the hazard record itself may be this pair's.
             emit::clear_written(&mut ops);
-            exit(&mut ops, mask, cur, false, ST_BAIL);
+            emit::exit(&mut ops, mask, cur, false, ST_BAIL);
             break;
         }
 
-        let reads = if branchy { emit::branch_vi_reads(lower) } else { [None, None] };
+        let reads = if branchy { shared::branch_vi_reads(lower) } else { [None, None] };
         let reading = reads.iter().any(Option::is_some);
-        let hz = emit::Hazard {
+        let hz = shared::Hazard {
             set: None,
             read: prev_dest.filter(|d| reads.contains(&Some(*d))),
             dynamic: first && reading,
@@ -282,13 +282,13 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
         // branch on, and that pair checks at run time, so record it
         // whether or not anything reads it.
         let delay_set = dest_of(dl, du);
-        emit::pair(&mut ops, d, du, dl, emit::Hazard { set: delay_set, ..Default::default() });
-        exit_hazard(&mut ops, delay_set.is_some());
-        exit(&mut ops, mask, (d + 1) & mask, branchy, if ebit { ST_END } else { 0 });
+        emit::pair(&mut ops, d, du, dl, shared::Hazard { set: delay_set, ..Default::default() });
+        emit::exit_hazard(&mut ops, delay_set.is_some());
+        emit::exit(&mut ops, mask, (d + 1) & mask, branchy, if ebit { ST_END } else { 0 });
         break;
     }
 
-    epilogue(&mut ops);
+    emit::epilogue(&mut ops);
     let code = ops.finalize().expect("dynasm assembly failed");
     let ptr = jit.images[jit.cur].arena.place(&code);
     debug_assert_eq!(ptr as usize, base);
@@ -299,66 +299,9 @@ fn compile(jit: &mut Vu1Jit, vu: &Vu1, pc: u16) -> Entry {
     entry
 }
 
-fn exit_hazard(ops: &mut Ops, delay_set: bool) {
-    emit::exit_hazard(ops, delay_set);
-}
-
 fn fetch(vu: &Vu1, pc: u16) -> (u32, u32) {
     let a = (pc & vu.pc_mask) as usize * 8;
     let lower = u32::from_le_bytes(vu.micro[a..a + 4].try_into().unwrap());
     let upper = u32::from_le_bytes(vu.micro[a + 4..a + 8].try_into().unwrap());
     (lower, upper)
-}
-
-/// Leave `next_pc` where the interpreter would and return `status` with the
-/// retired pair count. With `branchy`, r14d holds the terminator's pending
-/// branch: `NO_BRANCH` means it was not taken and `fallthrough` stands.
-fn exit(ops: &mut Ops, mask: u16, fallthrough: u16, branchy: bool, status: u32) {
-    if branchy {
-        dynasm!(ops ; .arch x64
-            ; cmp r14d, NO_BRANCH as i32
-            ; je >not_taken
-            ; and r14d, mask as i32
-            ; mov WORD [rbx + emit::next_pc_off()], r14w
-            ; jmp >done
-            ; not_taken:
-        );
-    }
-    dynasm!(ops ; .arch x64
-        ; mov WORD [rbx + emit::next_pc_off()], fallthrough as i16
-        ; done:
-        ; mov eax, r15d
-    );
-    if status != 0 {
-        dynasm!(ops ; .arch x64 ; or eax, status as i32);
-    }
-    dynasm!(ops ; .arch x64 ; jmp ->epilogue);
-}
-
-fn prologue(ops: &mut Ops) {
-    dynasm!(ops ; .arch x64
-        ; push rbx ; push rbp ; push r12 ; push r13 ; push r14 ; push r15
-        // Six pushes plus this leave rsp 16-aligned at every inner call,
-        // and cover Windows' 32-byte shadow space with room for a fifth
-        // argument on the stack.
-        ; sub rsp, 40
-    );
-    #[cfg(windows)]
-    dynasm!(ops ; .arch x64 ; mov rbx, rcx ; mov r12, rdx ; mov r13, r8);
-    #[cfg(not(windows))]
-    dynasm!(ops ; .arch x64 ; mov rbx, rdi ; mov r12, rsi ; mov r13, rdx);
-    dynasm!(ops ; .arch x64
-        ; xor r15d, r15d
-        ; mov r14d, NO_BRANCH as i32
-        ; mov rbp, QWORD emit::consts_addr()
-    );
-}
-
-fn epilogue(ops: &mut Ops) {
-    dynasm!(ops ; .arch x64
-        ; ->epilogue:
-        ; add rsp, 40
-        ; pop r15 ; pop r14 ; pop r13 ; pop r12 ; pop rbp ; pop rbx
-        ; ret
-    );
 }

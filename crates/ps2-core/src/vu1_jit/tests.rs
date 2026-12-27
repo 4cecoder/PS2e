@@ -6,6 +6,13 @@ use super::*;
 use crate::gif::Gif;
 use crate::gs::GsFront;
 
+/// How many random programs each random test runs: `base`, times the
+/// integer in `PS2E_VU1_TEST_SCALE` when set, for a longer soak.
+fn rounds(base: usize) -> usize {
+    let scale = std::env::var("PS2E_VU1_TEST_SCALE").ok().and_then(|v| v.parse().ok());
+    base * scale.unwrap_or(1)
+}
+
 /// Everything a microprogram can leave behind.
 ///
 /// `mac_seen`/`status_seen` are deliberately absent: they are pipeline
@@ -59,6 +66,11 @@ fn run(pairs: &[(u32, u32)], jit: bool) -> Snapshot {
 /// NaNs and denormals do reach the FMACs, and they are exactly what the
 /// result clamp and the flag rules are there for.
 fn run_seeded(pairs: &[(u32, u32)], jit: bool, wild: bool) -> Snapshot {
+    run_with(pairs, jit, wild, &|_| {})
+}
+
+/// [`run_seeded`], then `tweak` the machine just before it starts.
+fn run_with(pairs: &[(u32, u32)], jit: bool, wild: bool, tweak: &dyn Fn(&mut Vu1)) -> Snapshot {
     let mut vu = Vu1::new();
     for (n, &(u, l)) in pairs.iter().enumerate() {
         let mut w = [0u8; 8];
@@ -77,7 +89,7 @@ fn run_seeded(pairs: &[(u32, u32)], jit: bool, wild: bool) -> Snapshot {
         ];
     }
     if wild {
-        const ODD: [u32; 8] = [
+        const ODD: [u32; 16] = [
             0x7F80_0000, // +inf
             0xFF80_0000, // -inf
             0x7FC0_0000, // NaN
@@ -86,10 +98,25 @@ fn run_seeded(pairs: &[(u32, u32)], jit: bool, wild: bool) -> Snapshot {
             0x8000_0000, // -0
             0x7F7F_FFFF, // largest finite
             0x0080_0000, // smallest normal
+            0xFFC0_0000, // negative quiet NaN
+            0x7F80_0001, // signalling NaN
+            0xFFBF_FFFF, // negative NaN with a payload
+            0x7FFF_FFFF, // largest positive NaN
+            0x8000_0001, // negative denormal
+            0xFF7F_FFFF, // most negative finite
+            0x0000_0000, // +0
+            0x3F80_0000, // 1.0
         ];
         for r in 1..32 {
             for f in 0..4 {
-                vu.vf[r][f] = ODD[(r * 4 + f) % ODD.len()];
+                vu.vf[r][f] = ODD[(r * 7 + f * 3) % ODD.len()];
+                // Every third lane is arbitrary bits instead, so the
+                // operand pairs are not the same few combinations in every
+                // program.
+                if (r + f) % 3 == 0 {
+                    let h = (r as u32).wrapping_mul(0x9E37_79B1) ^ (f as u32).wrapping_mul(0x85EB_CA6B);
+                    vu.vf[r][f] = h ^ (h >> 15).wrapping_mul(0x2C1B_3C6D);
+                }
             }
         }
     }
@@ -104,6 +131,7 @@ fn run_seeded(pairs: &[(u32, u32)], jit: bool, wild: bool) -> Snapshot {
     for (n, b) in vu.data.iter_mut().enumerate() {
         *b = (n as u8).wrapping_mul(31).wrapping_add(7);
     }
+    tweak(&mut vu);
     if jit {
         vu.set_jit(true).expect("arena");
     }
@@ -112,14 +140,44 @@ fn run_seeded(pairs: &[(u32, u32)], jit: bool, wild: bool) -> Snapshot {
     snapshot(&vu)
 }
 
+/// Compare the two runs, and on a difference name the fields that differ
+/// and the program, which the derived `Debug` of a whole snapshot buries.
+#[track_caller]
+fn same(pairs: &[(u32, u32)], interp: Snapshot, jit: Snapshot) {
+    if interp == jit {
+        return;
+    }
+    let mut diff = String::new();
+    for r in 0..32 {
+        if interp.vf[r] != jit.vf[r] {
+            diff += &format!("vf{r}: interp {:08x?} jit {:08x?}\n", interp.vf[r], jit.vf[r]);
+        }
+    }
+    for (name, a, b) in [
+        ("acc", format!("{:08x?}", interp.acc), format!("{:08x?}", jit.acc)),
+        ("mac", format!("{:x}", interp.mac), format!("{:x}", jit.mac)),
+        ("status", format!("{:x}", interp.status), format!("{:x}", jit.status)),
+        ("flag_pipe", format!("{:x?}", interp.flag_pipe), format!("{:x?}", jit.flag_pipe)),
+        ("vi", format!("{:?}", interp.vi), format!("{:?}", jit.vi)),
+        ("next_pc", format!("{}", interp.next_pc), format!("{}", jit.next_pc)),
+        ("data", format!("{}", interp.data == jit.data), String::from("true")),
+    ] {
+        if a != b {
+            diff += &format!("{name}: interp {a} jit {b}\n");
+        }
+    }
+    let prog: Vec<String> = pairs.iter().map(|(u, l)| format!("({u:#010x}, {l:#010x})")).collect();
+    panic!("recompiler and interpreter differ\n{diff}program: {}", prog.join(", "));
+}
+
 #[track_caller]
 fn agree(pairs: &[(u32, u32)]) {
-    assert_eq!(run(pairs, false), run(pairs, true));
+    same(pairs, run(pairs, false), run(pairs, true));
 }
 
 #[track_caller]
 fn agree_wild(pairs: &[(u32, u32)]) {
-    assert_eq!(run_seeded(pairs, false, true), run_seeded(pairs, true, true));
+    same(pairs, run_seeded(pairs, false, true), run_seeded(pairs, true, true));
 }
 
 const NOP_UPPER: u32 = 0x3C | (0x2F & 3) | ((0x2F & 0x7C) << 4);
@@ -280,7 +338,7 @@ fn random_upper_pipeline_programs_agree() {
         seed ^= seed << 17;
         seed
     };
-    for _ in 0..64 {
+    for _ in 0..rounds(64) {
         let mut p: Vec<(u32, u32)> = (0..40)
             .map(|_| {
                 let u = (next() as u32) & 0x3FFF_FFFF;
@@ -303,11 +361,11 @@ fn random_lower_pipeline_programs_agree() {
         seed ^= seed << 17;
         seed
     };
-    for _ in 0..64 {
+    for _ in 0..rounds(64) {
         let mut p: Vec<(u32, u32)> = Vec::new();
         while p.len() < 40 {
             let l = next() as u32;
-            if super::emit::is_branch(l) {
+            if super::shared::is_branch(l) {
                 continue;
             }
             p.push((upper(0x28, 0xF, 2, 3, 4), l));
@@ -330,11 +388,11 @@ fn random_lower_special_programs_agree() {
         seed ^= seed << 17;
         seed
     };
-    for _ in 0..64 {
+    for _ in 0..rounds(64) {
         let mut p: Vec<(u32, u32)> = Vec::new();
         while p.len() < 40 {
             let l = 0x8000_0000 | (next() as u32 & 0x01FF_FFFF);
-            if super::emit::is_branch(l) {
+            if super::shared::is_branch(l) {
                 continue;
             }
             p.push((upper(0x28, 0xF, 2, 3, 4), l));
@@ -357,7 +415,7 @@ fn random_forward_branch_programs_agree() {
         seed
     };
     const BRANCHES: [u32; 8] = [0x20, 0x21, 0x24, 0x25, 0x28, 0x29, 0x2C, 0x2F];
-    for _ in 0..96 {
+    for _ in 0..rounds(96) {
         let mut p: Vec<(u32, u32)> = Vec::new();
         for pair in 0..24u32 {
             let u = upper(0x28, 0xF, 2, 3, (pair % 20) + 4);
@@ -390,7 +448,7 @@ fn random_upper_pipeline_programs_agree_on_wild_bits() {
         seed ^= seed << 17;
         seed
     };
-    for _ in 0..64 {
+    for _ in 0..rounds(64) {
         let mut p: Vec<(u32, u32)> = (0..40)
             .map(|_| ((next() as u32) & 0x3FFF_FFFF, NOP_LOWER))
             .collect();
@@ -411,11 +469,11 @@ fn random_lower_pipeline_programs_agree_on_wild_bits() {
         seed ^= seed << 17;
         seed
     };
-    for _ in 0..64 {
+    for _ in 0..rounds(64) {
         let mut p: Vec<(u32, u32)> = Vec::new();
         while p.len() < 40 {
             let l = next() as u32;
-            if super::emit::is_branch(l) {
+            if super::shared::is_branch(l) {
                 continue;
             }
             p.push((upper(0x28, 0xF, 2, 3, 4), l));
@@ -611,4 +669,41 @@ fn a_bail_to_the_interpreter_does_not_carry_a_stale_write_record() {
     let a = run(&pairs, false);
     assert!(!marked(&a));
     assert_eq!(a, run(&pairs, true));
+}
+
+/// When both operands of an FMAC are NaN the CPU returns the first, and its
+/// sign survives into the clamped result, so the order the interpreter's
+/// compiled code takes the operands in is observable. Every FMAC encoding,
+/// every pairing of NaNs of both signs, quiet and signalling, in the second
+/// operand's every position.
+///
+/// Only the ARM backend measures that order. The x86-64 one assumes the
+/// interpreter takes the operands in SSE order and disagrees for some
+/// encodings, which no real program reaches (the VU has no NaNs).
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn fmac_nan_operand_order_agrees() {
+    const NANS: [u32; 5] = [0x7F80_0001, 0xFF80_0001, 0x7FC0_0000, 0xFFC0_0000, 0x3F80_0000];
+    let mut ops: Vec<u32> = (0..0x30u32).map(|op| op | (0xF << 21) | (2 << 16) | (1 << 11) | (3 << 6)).collect();
+    // The A-suffixed table: its index lives in the bits fd uses elsewhere.
+    ops.extend((0..0x30u32).map(|op| {
+        0x3C | (op & 3) | ((op & 0x7C) << 4) | (0xF << 21) | (2 << 16) | (1 << 11)
+    }));
+    for &instr in &ops {
+        let p = [(instr, NOP_LOWER), END];
+        for &a in &NANS {
+            for &b in &NANS {
+                for &c in &NANS {
+                    let seed = |vu: &mut Vu1| {
+                        vu.vf[1] = [a; 4];
+                        vu.vf[2] = [b; 4];
+                        vu.q = f32::from_bits(b);
+                        vu.i = f32::from_bits(b);
+                        vu.acc = [c; 4];
+                    };
+                    same(&p, run_with(&p, false, false, &seed), run_with(&p, true, false, &seed));
+                }
+            }
+        }
+    }
 }
