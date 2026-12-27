@@ -105,10 +105,10 @@ pub struct VoiceRegs {
 }
 
 impl Voice {
-    /// Key on: restart from `ssa` with a fresh envelope.
+    /// Key on: restart from `ssa` with a fresh envelope. LSAX keeps its
+    /// value, but a loop-start flag in the data may move it again.
     pub fn key_on(&mut self, ssa: u32) {
         self.nax = ssa & 0xF_FFFF;
-        self.lsax = self.nax;
         self.lsax_pinned = false;
         self.pos = 28;
         self.hist = [0; 2];
@@ -308,6 +308,19 @@ mod tests {
         assert_eq!(fetched_at, vec![0x10, 0x18, 0x10]);
         assert!(v.endx);
         assert!(v.active());
+    }
+
+    /// A streaming driver points LSAX at the second half of its buffer and
+    /// then keys the voice on; the data carries no loop-start flag.
+    #[test]
+    fn a_loop_address_written_before_key_on_is_kept() {
+        let mut ram = vec![0u8; 0x100];
+        ram[0x10..0x20].copy_from_slice(&block(0x03, 0x1));
+        ram[0x40..0x50].copy_from_slice(&block(0x03, 0x1));
+        let mut v = Voice { lsax: 0x20, lsax_pinned: true, ..Voice::default() };
+        v.key_on(0x8);
+        let fetched: Vec<u32> = (0..56).filter_map(|_| v.step(&ram, regs()).1.then_some(v.nax)).collect();
+        assert_eq!(fetched, vec![0x10, 0x28], "the second fetch is the block at LSAX");
     }
 
     #[test]

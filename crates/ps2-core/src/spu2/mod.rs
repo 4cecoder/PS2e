@@ -703,7 +703,7 @@ mod tests {
         // One looping block of constant +0x1000-ish samples at halfword 0x1000.
         let base = 0x1000 * 2;
         spu.ram[base] = 0x00; // shift 0, no filter
-        spu.ram[base + 1] = 0x03; // end + repeat
+        spu.ram[base + 1] = 0x07; // loop start + end + repeat
         for b in &mut spu.ram[base + 2..base + 16] {
             *b = 0x11;
         }

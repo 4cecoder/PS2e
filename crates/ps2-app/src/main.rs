@@ -706,6 +706,11 @@ fn run_headless(
             } else {
                 sys.framebuffer()
             };
+            // Between video modes there is no picture; the run goes on.
+            if w == 0 || h == 0 {
+                eprintln!("no picture at cycle {}; skipped {numbered}", sys.cycles);
+                continue;
+            }
             if let Err(e) = write_image(&numbered, w, h, &rgba) {
                 eprintln!("error: screenshot failed: {e}");
                 return ExitCode::FAILURE;

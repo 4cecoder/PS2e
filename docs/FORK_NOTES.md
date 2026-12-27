@@ -31,6 +31,7 @@ who port or decompile PS2 games. Take anything here that is useful.
 | [VU constant and divide timing](#9-vu-constant-and-divide-timing) | Yes | Observed | Kept |
 | [Faster software drawing](#10-faster-software-drawing) | Yes, same pixels | Tests | Kept |
 | [16-bit frames and Z buffers](#11-16-bit-frames-and-z-buffers) | Yes | Documented | Kept |
+| [Voice loop address](#12-voice-loop-address) | Yes | Observed | Kept |
 | Timer interrupt on every match | Yes | Contradicted | **Dropped** |
 | EE access to `0x1D000000` | Yes | One write seen | **Not included** |
 | Tests, hooks and docs | No | | Kept |
@@ -134,6 +135,16 @@ who port or decompile PS2 games. Take anything here that is useful.
   to a 16-bit buffer, so its 3D scenes were coloured noise.
 - **Test:** `cargo test -p ps2-core sixteen_bit`
 - **Limits:** no dithering, and only the per-pixel path draws them.
+
+### 12. Voice loop address
+
+- **What:** starting a sound voice keeps the loop address (`LSAX`) written
+  before it. It was overwritten with the voice's start address.
+- **Why:** a music driver starts the first half of its buffer with `LSAX` on
+  the second half. The first half looped on itself, and the driver, which waits
+  to see the second half playing, did not refill it. The title music of *Ed,
+  Edd n Eddy: The Mis-Edventures* repeated its first second for 29 seconds.
+- **Test:** `cargo test -p ps2-core a_loop_address_written_before_key_on`
 
 ## Answers to the review of pull request 1
 
