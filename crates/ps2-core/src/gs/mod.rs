@@ -580,9 +580,7 @@ impl Gs {
             return;
         }
         let _p = crate::prof::scope(crate::prof::Slot::GsXfer);
-        // Queued primitives may sample the region this transfer overwrites.
-        self.flush_batch();
-        self.clut_memory_changing();
+        self.upload_starting();
         let dbp = ((self.bitbltbuf >> 32) & 0x3FFF) as u32;
         let dbw = ((self.bitbltbuf >> 48) & 0x3F) as u32;
         let dsax = ((self.trxpos >> 32) & 0x7FF) as u32;
@@ -720,14 +718,29 @@ impl Gs {
         }
     }
 
+    /// The transfer set up in BITBLTBUF is about to write local memory:
+    /// draw the queue first if it uses any of that memory. A game that
+    /// uploads each texture just before drawing with it would otherwise
+    /// never have more than one texture's primitives queued.
+    fn upload_starting(&mut self) {
+        let dbp = ((self.bitbltbuf >> 32) & 0x3FFF) as u32;
+        let dbw = ((self.bitbltbuf >> 48) & 0x3F) as u32;
+        let dpsm = ((self.bitbltbuf >> 56) & 0x3F) as u32;
+        let (x, y) = (((self.trxpos >> 32) & 0x7FF) as u32, ((self.trxpos >> 48) & 0x7FF) as u32);
+        let (w, h) = ((self.trxreg & 0xFFF) as u32, ((self.trxreg >> 32) & 0xFFF) as u32);
+        if self.raster.upload_conflicts(dbp, dbw, dpsm, (x, y), (w, h)) {
+            self.flush_batch();
+        }
+        self.clut_memory_changing();
+    }
+
     /// HWREG: one 64-bit chunk of a HOST->LOCAL image transfer.
     fn hwreg(&mut self, v: u64) {
         if self.trxdir != 0 {
             return;
         }
         let _p = crate::prof::scope(crate::prof::Slot::GsXfer);
-        self.flush_batch();
-        self.clut_memory_changing();
+        self.upload_starting();
         let dbp = ((self.bitbltbuf >> 32) & 0x3FFF) as u32;
         let dbw = ((self.bitbltbuf >> 48) & 0x3F) as u32;
         let dpsm = ((self.bitbltbuf >> 56) & 0x3F) as u32;
@@ -2189,6 +2202,59 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Uploads between draws leave the queue alone unless they touch what
+    /// it uses, and the picture is the same as drawing everything first.
+    #[test]
+    fn uploads_between_draws_do_not_change_the_picture() {
+        let scene = |flush_first: bool, mut seed: u64| {
+            let mut rnd = move |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let mut gs = Gs::new();
+            gs.write_reg(0x1A, 1); // PRMODECONT: use PRIM
+            gs.write_reg(0x4C, 4 << 16); // FRAME_1: bp 0, fbw 4, PSMCT32
+            gs.write_reg(0x4E, 1 << 32); // ZBUF_1: masked
+            gs.write_reg(0x40, (255u64 << 16) | (255u64 << 48)); // SCISSOR_1
+            gs.write_reg(0x18, 0);
+            gs.write_reg(0x47, 0);
+            for _ in 0..60 {
+                // A few overlapping places, one of them inside the frame
+                // and one that runs past the end of local memory.
+                let tbp = [3000, 3016, 3064, 3500, 64, 0x3FF0][rnd(6) as usize];
+                let psm = [0u64, 0x02, 0x13, 0x14, 0x1B][rnd(5) as usize];
+                let (w, h) = (16u64, rnd(60) + 4);
+                if rnd(3) > 0 {
+                    if flush_first {
+                        gs.flush_pending();
+                    }
+                    gs.write_reg(0x50, (tbp << 32) | (2 << 48) | (psm << 56));
+                    gs.write_reg(0x51, (rnd(8) * 16) << 32 | (rnd(40) << 48));
+                    gs.write_reg(0x52, w | (h << 32));
+                    gs.write_reg(0x53, 0);
+                    let bits = [32, 16, 8, 4, 8][[0u64, 0x02, 0x13, 0x14, 0x1B].iter().position(|&p| p == psm).unwrap()];
+                    let data: Vec<u64> = (0..w * h * bits / 64).map(|_| rnd(u64::MAX)).collect();
+                    gs.image(&data);
+                }
+                // TEX0_1: 64x64, TCC, DECAL, palette at 3900 loaded each time.
+                gs.write_reg(0x06, tbp | (2 << 14) | (psm << 20) | (6 << 26) | (6 << 30) | (1 << 34) | (1 << 35) | (3900 << 37) | (1 << 61));
+                gs.write_reg(0x00, 6 | (1 << 4) | (1 << 8));
+                let (x, y) = (rnd(200) * 16, rnd(200) * 16);
+                for d in [0u64, 48] {
+                    gs.write_reg(0x03, (d * 16) | ((d * 16) << 16));
+                    gs.write_reg(0x05, (x + d * 16) | ((y + d * 16) << 16));
+                }
+            }
+            gs.vram_snapshot()
+        };
+        for seed in 1..60 {
+            let (queued, flushed) = (scene(false, seed * 0x9E37_79B9), scene(true, seed * 0x9E37_79B9));
+            assert!(queued == flushed, "seed {seed}");
+        }
     }
 
     /// A failing alpha test on an untextured sprite (the constant-colour

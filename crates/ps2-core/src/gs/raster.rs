@@ -623,7 +623,7 @@ impl Batch {
 
     /// Would this read see memory the queue already wrote?
     fn after_write(&self, r: &std::ops::Range<u32>) -> bool {
-        self.writes.iter().any(|w| r.start < w.end && w.start < r.end)
+        self.writes.iter().any(|w| blocks_meet(r, &(w.start..w.end)))
     }
 
     /// Would this write disturb memory the queue already sampled? A lane
@@ -631,7 +631,7 @@ impl Batch {
     /// write reaches an earlier primitive's read as soon as the two land in
     /// different bands — the batch has to be split between them.
     fn before_read(&self, r: &std::ops::Range<u32>) -> bool {
-        self.reads.iter().any(|t| r.start < t.1 && t.0 < r.end)
+        self.reads.iter().any(|t| blocks_meet(r, &(t.0..t.1)))
     }
 
     /// Would this write land on memory the queue already writes through a
@@ -639,8 +639,16 @@ impl Batch {
     fn aliases(&self, r: &std::ops::Range<u32>, base: u32, bw: u32) -> bool {
         self.writes
             .iter()
-            .any(|w| (w.base != base || w.bw != bw) && r.start < w.end && w.start < r.end)
+            .any(|w| (w.base != base || w.bw != bw) && blocks_meet(r, &(w.start..w.end)))
     }
+}
+
+/// Whether two block ranges share memory. A range may run past the end of
+/// local memory, where addresses wrap to 0.
+fn blocks_meet(a: &std::ops::Range<u32>, b: &std::ops::Range<u32>) -> bool {
+    const BLOCKS: u32 = 0x4000;
+    let meet = |da: u32, db: u32| a.start + da < b.end + db && b.start + db < a.end + da;
+    meet(0, 0) || meet(BLOCKS, 0) || meet(0, BLOCKS)
 }
 
 /// Line geometry: the DDA re-derives everything else per step.
@@ -1275,6 +1283,19 @@ impl SoftRaster {
         }
     }
 
+    /// Whether an upload to this rectangle of a buffer overwrites memory
+    /// the queue still reads or writes (conservative).
+    pub(super) fn upload_conflicts(&self, bp: u32, bw: u32, psm: u32, (x, y): (u32, u32), (w, h): (u32, u32)) -> bool {
+        if self.batch.queued.is_empty() || w == 0 || h == 0 {
+            return false;
+        }
+        let (page_rows, stride) = Self::tex_page_geom(psm, bw);
+        let page_width = if matches!(psm, PSMT8 | PSMT4) { 128 } else { 64 };
+        let start = bp + y / page_rows * stride;
+        let end = bp + (y + h - 1) / page_rows * stride + ((x + w - 1) / page_width + 1) * 32;
+        x + w > 2048 || y + h > 2048 || self.internal_2x() || self.batch.before_read(&(start..end)) || self.batch.after_write(&(start..end))
+    }
+
     /// Block range the texture may be sampled from (conservative): `tex_v`
     /// is the texel row range the primitive samples (`None` = unknown,
     /// assume the whole declared height). `None` result = untextured.
@@ -1335,7 +1356,7 @@ impl SoftRaster {
                 self.flush_batch(host);
             }
             let overlaps = |w: &Option<std::ops::Range<u32>>| {
-                w.as_ref().is_some_and(|w| t.start < w.end && w.start < t.end)
+                w.as_ref().is_some_and(|w| blocks_meet(t, w))
             };
             if overlaps(&fb) || overlaps(&zb) {
                 self.flush_batch(host);
